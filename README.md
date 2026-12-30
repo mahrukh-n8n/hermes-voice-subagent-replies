@@ -24,12 +24,14 @@ Use Node 26 and Hermes's pinned pnpm 12.15.0. From the **full Hermes Git checkou
 ```sh
 pnpm install --frozen-lockfile --filter hermes... --filter ./tests-js --filter ./apps/bootstrap-installer
 cd apps/desktop
-pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=6
+pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/app/session/hooks/use-session-actions src/lib/delegation-late-audio src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=6
 pnpm run typecheck
 pnpm run build:webapp
 ```
 
-Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports; they do not prove sound from a physical speaker. To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
+Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. **Real audio and two real browser windows have not been tested.** To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
+
+In **GPT-Live**, the patch routes the reply to the call so it can be heard, but the voice model can still reword it. It does not guarantee exact wording. **Chained mode** is safer when exact wording matters because it sends the reply text directly to text-to-speech. GPT-Live also uses one untagged audio track: after cancelling before audio, the client stays muted until it observes output drain. If the provider silently drops the cancelled reading, the first later audio burst may be muted instead; there is no per-reading playback acknowledgement on this transport.
 
 ## After a Hermes update
 

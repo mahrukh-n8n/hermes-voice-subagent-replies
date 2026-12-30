@@ -190,55 +190,170 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +  })
 +  expect(audio.chain).toHaveBeenCalledOnce()
 +})
-diff --git a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
-index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..5bac58e804c66768233c6b4547b4707b8df58cd1 100644
---- a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
-+++ b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
-@@ -240,6 +240,21 @@ export function useLiveVoiceAdmissions(
- // A voice aside or steer row joins the running turn; any other user row starts a turn.
- const continuesTurn = (message: ChatMessage) => message.voiceAside === true
- 
-+/** Completion replies belong to the call's final-only queue, not generic readers. */
-+function followsDelegationNotice(messages: ChatMessage[], assistantId: string): boolean {
-+  const index = messages.findIndex(message => message.id === assistantId)
-+  for (let i = index - 1; i >= 0; i -= 1) {
-+    const message = messages[i]
-+    if (message.asyncResultKind) {
-+      return message.asyncResultKind === 'delegation'
-+    }
-+    if (message.role === 'user' && !continuesTurn(message)) {
-+      return false
-+    }
+diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..01417e06801c9ce7d678826e6cbad47edf2df1ee
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx
+@@ -0,0 +1,137 @@
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++import { noteGatewaySocketState } from '@/store/gateway-socket-states'
++
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++
++const socket = vi.hoisted(() => ({
++  state: 'open',
++  onState: vi.fn<(callback: (state: string) => void) => () => void>(() => () => {})
++}))
++const replacement = vi.hoisted(() => ({ onState: vi.fn(() => () => {}) }))
++vi.mock('@/store/gateway', () => ({
++  gatewayRouteState: () => ({ gateway: socket.state === 'open' ? socket : socket.state === 'replaced' ? replacement : null, open: socket.state !== 'connecting' })
++}))
++const claims = vi.hoisted(() => new Set<string>())
++const holdClaim = vi.hoisted(() => ({ wait: undefined as Promise<boolean> | undefined }))
++vi.mock('@/store/ambient', () => ({
++  ownsAmbientCue: async (key: string) => {
++    if (holdClaim.wait && key.endsWith(':pending-old-claim')) return holdClaim.wait
++    if (claims.has(key)) return false
++    claims.add(key)
++    return true
 +  }
-+  return false
++}))
++
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'chat-a' }
++function emit(turnId: string, route = scope) {
++  noteDelegationSpeechEvent(
++    route,
++    { type: 'message.start', payload: { display_kind: 'async_delegation_complete' } },
++    turnId
++  )
++  noteDelegationSpeechEvent(
++    route,
++    { type: 'message.complete', payload: { status: 'complete', text: turnId } },
++    turnId,
++    [
++      { id: `card-${turnId}`, role: 'system', parts: [], messageUid: turnId, asyncResultKind: 'delegation' },
++      { id: turnId, role: 'assistant', delegationReplyTurnId: turnId, parts: [{ type: 'text', text: turnId }] }
++    ]
++  )
 +}
 +
- /** A chat's reply readers for voice: `messages()` reads its rows now, `sessionId` names whose
-  *  spoken-reply ledger, `turnRunning()` whether a turn runs. */
- export function voiceReplyReaders(
-@@ -253,7 +268,7 @@ export function voiceReplyReaders(
++const tick = () =>
++  act(async () => {
++    await vi.advanceTimersByTimeAsync(300)
++  })
++function mount() {
++  let quiet = true
++  const ready = () => quiet
++  const play = vi.fn(() => {
++    quiet = false
++    return true
++  })
++  const ownerHeld = () => true
++  const hook = renderHook(
++    ({ active, muted, route }) =>
++      useDelegationReplyQueue({
++        active,
++        muted,
++        scope: route,
++        ownerHeld,
++        ready,
++        play
++      }),
++    { initialProps: { active: true, muted: false, route: scope } }
++  )
++  return {
++    ...hook,
++    play,
++    setQuiet: (next: boolean) => {
++      quiet = next
++    }
++  }
++}
++
++beforeEach(() => {
++  vi.useFakeTimers()
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn() })
++  claims.clear()
++  holdClaim.wait = undefined
++  socket.state = 'open'
++  socket.onState.mockClear()
++})
++afterEach(() => {
++  cleanup()
++  vi.unstubAllGlobals()
++  vi.useRealTimers()
++})
++
++
++it('takes fresh completions from the same scope after a socket replacement', async () => {
++  const h = mount()
++  emit('before-disconnect')
++  await tick()
++  expect(h.play).toHaveBeenCalledTimes(1)
++  emit('queued-on-old-socket')
++  act(() => {
++    socket.state = 'connecting'
++    socket.onState.mock.calls[0]?.[0]('connecting')
++    noteGatewaySocketState()
++  })
++  act(() => {
++    socket.state = 'replaced'
++    noteGatewaySocketState()
++  })
++  h.setQuiet(true)
++  emit('before-disconnect') // duplicate on the new socket
++  emit('fresh-after-reconnect')
++  await tick()
++  expect(h.play.mock.calls).toEqual([
++    [expect.objectContaining({ text: 'before-disconnect' })],
++    [expect.objectContaining({ text: 'fresh-after-reconnect' })]
++  ])
++})
++
++it('does not wait for a claim from a replaced socket', async () => {
++  const h = mount()
++  let resolveOld!: (value: boolean) => void
++  holdClaim.wait = new Promise(resolve => { resolveOld = resolve })
++  emit('pending-old-claim')
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  act(() => {
++    socket.state = 'replaced'
++    noteGatewaySocketState()
++  })
++  emit('new-before-old-claim-settles')
++  await tick()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'new-before-old-claim-settles' }))
++  h.setQuiet(true)
++  resolveOld(true)
++  await tick()
++  expect(h.play).toHaveBeenCalledTimes(1)
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
+index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..1800ec835f35064986f1d5ab2de5cc8896ef36ce 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
+@@ -253,7 +253,7 @@ export function voiceReplyReaders(
      const last = all.findLast(m => m.role === 'assistant' && !m.hidden)
      const spoken = resolveSpokenReply(sessionId, all)
  
 -    if (!last || last.id === spoken?.id) {
-+    if (!last || last.id === spoken?.id || followsDelegationNotice(all, last.id)) {
++    if (!last || last.id === spoken?.id || last.delegationReplyTurnId) {
        return null
      }
  
-@@ -284,7 +299,16 @@ export function voiceReplyReaders(
+@@ -284,7 +284,10 @@ export function voiceReplyReaders(
    const turnSpeech = (answerOnly: boolean, turn?: TurnWindow) => {
      const all = messages()
  
 -    return collectUnspokenTurnSpeech(inTurnWindow(all, turn), resolveSpokenReply(sessionId, all)?.id ?? null, continuesTurn, {
 +    const spoken = resolveSpokenReply(sessionId, all)?.id ?? null
 +    const window = inTurnWindow(all, turn)
-+    let delegation = window[0] ? followsDelegationNotice(all, window[0].id) : false
-+    const eligible = window.filter(message => {
-+      if (message.asyncResultKind || (message.role === 'user' && !continuesTurn(message))) {
-+        delegation = message.asyncResultKind === 'delegation'
-+      }
-+      return !delegation || message.role !== 'assistant' || message.id === spoken
-+    })
++    const eligible = window.filter(message => !message.delegationReplyTurnId || message.id === spoken)
 +    return collectUnspokenTurnSpeech(eligible, spoken, continuesTurn, {
        answerOnly,
        turnRunning: !turn?.through && turnRunning()
@@ -301,7 +416,7 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..3817ce3cb37c4597c23899ba16f1b7e3
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6b75572dec03276deefe1b320a37e4f303ebf87
+index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182cafb4b9cb6
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 @@ -0,0 +1,166 @@
@@ -341,7 +456,7 @@ index 0000000000000000000000000000000000000000..d6b75572dec03276deefe1b320a37e4f
 +    turnId,
 +    [
 +      { id: `card-${turnId}`, role: 'system', parts: [], messageUid: turnId, asyncResultKind: 'delegation' },
-+      { id: turnId, role: 'assistant', parts: [{ type: 'text', text: turnId }] }
++      { id: turnId, role: 'assistant', delegationReplyTurnId: turnId, parts: [{ type: 'text', text: turnId }] }
 +    ]
 +  )
 +}
@@ -473,15 +588,16 @@ index 0000000000000000000000000000000000000000..d6b75572dec03276deefe1b320a37e4f
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571b873216b
+index 0000000000000000000000000000000000000000..a799c3758694f1f755d69b127d93f3152c268a16
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,157 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
 +import { type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
 +import { ownsAmbientCue } from '@/store/ambient'
 +import { gatewayRouteState } from '@/store/gateway'
++import { $gatewaySocketStates } from '@/store/gateway-socket-states'
 +
 +interface Options {
 +  active: boolean
@@ -538,10 +654,8 @@ index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571
 +    }
 +
 +    const route = () => gatewayRouteState(connectionId, profile)
-+    const gateway = route().gateway
-+    if (!gateway) {
-+      return
-+    }
++    let gateway: ReturnType<typeof route>['gateway'] = null
++    let offState: (() => void) | undefined
 +    const held = () => {
 +      const current = latest.current
 +      return (
@@ -551,15 +665,14 @@ index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571
 +        current.scope.profile === profile &&
 +        current.scope.sessionId === sessionId &&
 +        current.ownerHeld() &&
-+        route().gateway === gateway
++        gateway !== null && route().gateway === gateway
 +      )
 +    }
 +    const cancelPlayback = latest.current.cancel
-+    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean }[] = []
++    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean | 'pending' }[] = []
 +    const seen = new Set<string>()
 +    let timer: number | undefined
 +    let live = true
-+    let claiming = false
 +
 +    const pump = () => {
 +      const entry = queue[0]
@@ -568,15 +681,14 @@ index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571
 +        timer = undefined
 +        return
 +      }
-+      if (!live || !held() || claiming || !latest.current.ready()) {
++      if (!live || !held() || entry.claim === 'pending' || !latest.current.ready()) {
 +        return
 +      }
 +      if (entry.claim === undefined) {
-+        claiming = true
++        entry.claim = 'pending'
 +        void claimReply(entry.reply.turnId)
 +          .catch(() => false)
 +          .then(owned => {
-+            claiming = false
 +            if (!live || queue[0] !== entry) {
 +              return
 +            }
@@ -608,14 +720,30 @@ index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571
 +      window.clearInterval(timer)
 +      timer = undefined
 +    }
-+    const offState = gateway.onState(state => {
-+      if (state !== 'open') {
-+        clear()
++    const bind = () => {
++      const next = route().gateway
++      if (next === gateway) {
++        return
 +      }
-+    })
++      offState?.()
++      if (gateway) {
++        clear()
++      } else {
++        watcher.reset()
++      }
++      gateway = next
++      offState = next?.onState(state => {
++        if (state !== 'open' && gateway === next) {
++          clear()
++        }
++      })
++    }
++    const offRoutes = $gatewaySocketStates.listen(bind)
++    bind()
 +    return () => {
 +      live = false
-+      offState()
++      offRoutes()
++      offState?.()
 +      clear()
 +      watcher.stop()
 +    }
@@ -776,7 +904,7 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
  }
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebde4a67c7c 100644
+index d33e00352e21b89d1861bfcf56e433bc78e43320..8c3d7ce13aaf1c7266d14fe31a1b8f7d9112c098 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
 @@ -2,6 +2,7 @@ import { atom, type WritableAtom } from 'nanostores'
@@ -827,7 +955,7 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebd
      setMuted(false)
      setStatus('thinking')
  
-@@ -1613,15 +1626,53 @@ export function useVoiceLiveConversation({
+@@ -1613,15 +1626,52 @@ export function useVoiceLiveConversation({
      status
    ])
  
@@ -844,7 +972,9 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebd
 +      (session.delegationSpeechReady?.() ?? true)
 +    )
 +  }
-+
+ 
+-      return next
+-    })
 +  const playDelegationReply = ({ text }: DelegationSpeech) => {
 +    const session = sessionRef.current
 +    if (!session || !delegationReplyReady()) {
@@ -858,16 +988,13 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebd
 +    }
 +    return true
 +  }
- 
--      return next
--    })
++
 +  const cancelDelegationReply = useCallback(() => {
 +    const session = sessionRef.current
-+    if (session && delegationRef.current === null && delegationSpeechSession.current?.session === session &&
-+        !(session.delegationSpeechReady?.() ?? !speakingRef.current)) {
++    if (session && delegationSpeechSession.current?.session === session) {
 +      if (session.cancelDelegationSpeech) {
 +        session.cancelDelegationSpeech()
-+      } else {
++      } else if (delegationRef.current === null && !(session.delegationSpeechReady?.() ?? !speakingRef.current)) {
 +        session.dropQueuedSpeech?.()
 +      }
 +    }
@@ -887,7 +1014,7 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebd
    /** No explicit turn boundary in full duplex; a nudge tells the voice to answer now. */
    const stopTurn = useCallback(() => {
      sessionRef.current?.instruct('The user has finished speaking. Respond now to what they said.')
-@@ -1668,6 +1719,9 @@ export function useVoiceLiveConversation({
+@@ -1668,6 +1718,9 @@ export function useVoiceLiveConversation({
  
    return {
      cancelPending,
@@ -997,8 +1124,88 @@ index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa
 +  send(['message.complete', { text: 'Final without a payload turn id.', status: 'complete' }], execution)
 +  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'a' }))
 +})
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..06f258bf1c99f4be4fc496885d149efd704fb54e
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx
+@@ -0,0 +1,74 @@
++import { act, cleanup } from '@testing-library/react'
++import { afterEach, expect, it, vi } from 'vitest'
++
++import { renderMessageStream, type GatewayFrame } from './test-harness'
++import { voiceReplyReaders } from '@/app/chat/composer/hooks/live-voice-admissions'
++import { toChatMessages } from '@/lib/chat-messages'
++import { watchDelegationReplies } from '@/lib/delegation-replies'
++
++import { reconcileResumeMessages } from '../use-session-actions/utils'
++
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'test-session' }
++const start = (id: string, kind = 'async_delegation_complete'): GatewayFrame => [
++  'message.start',
++  { turn_id: id, display_kind: kind, display_text: 'Raw completion card', text: 'Internal data' }
++]
++const complete = (id: string, text = 'Final visible reply.'): GatewayFrame => [
++  'message.complete',
++  { turn_id: id, status: 'complete', text }
++]
++
++function setup() {
++  const h = renderMessageStream(scope.sessionId)
++  const send = ([type, payload]: GatewayFrame, overrides = {}) =>
++    act(() =>
++      h.handleEvent({
++        type,
++        payload,
++        session_id: scope.sessionId,
++        profile: scope.profile,
++        ...overrides
++      })
++    )
++  const offer = vi.fn()
++  const watch = watchDelegationReplies(scope, offer)
++  stops.push(watch.stop)
++  return { send, offer, watch, h }
++}
++
++const stops: (() => void)[] = []
++afterEach(() => {
++  stops.splice(0).forEach(stop => stop())
++  cleanup()
++})
++
++
++it('keeps ordinary auto-read available for a follow-up turn with no visible user row', () => {
++  const { send, offer, h } = setup()
++  send(start('async'))
++  send(complete('async'))
++  expect(offer).toHaveBeenCalledTimes(1)
++  const readers = voiceReplyReaders(() => h.state().messages, undefined, () => false)
++  expect(readers.pendingResponse()).toBeNull()
++  send(['message.start', { turn_id: 'follow-up' }])
++  send(complete('follow-up', 'A later ordinary reply.'))
++  expect(h.text()).toBe('A later ordinary reply.')
++  expect(offer).toHaveBeenCalledTimes(1)
++  expect(readers.pendingResponse()?.text).toBe('A later ordinary reply.')
++})
++
++it('keeps a delegation reply excluded after a refresh of its exact durable row', () => {
++  const { h, send } = setup()
++  send(start('async'))
++  send(['message.complete', {
++    turn_id: 'async', status: 'complete', text: 'Repeated text.',
++    persisted_turn: { final_assistant_row_id: 11 }
++  }])
++  const previous = h.state().messages
++  const reload = (row: number) => reconcileResumeMessages(
++    toChatMessages([{ id: row, role: 'assistant', content: 'Repeated text.' }]), previous
++  )
++  const readers = (row: number) => voiceReplyReaders(() => reload(row), undefined, () => false)
++  expect(readers(11).pendingResponse()).toBeNull()
++  expect(readers(12).pendingResponse()?.text).toBe('Repeated text.')
++})
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
-index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..9cb70ad4e0301a8553b1647116b8fd7fdeaa2869 100644
+index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34babd6d2426f 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
 @@ -13,6 +13,7 @@ import {
@@ -1044,7 +1251,15 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..9cb70ad4e0301a8553b1647116b8fd7f
      // If the user clicked Stop (cancelRun set interrupted=true), don't
      // let a stale message.start from a chained turn (goal follow-up,
      // completion drain) or an in-flight LLM response re-arm busy.
-@@ -427,6 +440,11 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+@@ -418,6 +431,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+       // frame (#119569) can no longer claim its heartbeat-settled bubble.
+       heartbeatSettledStreamId: null,
+       streamTurnId: turnId || null,
++      streamDelegationReplyTurnId: turnId && payload?.display_kind === 'async_delegation_complete' ? turnId : undefined,
+       serverTurnStart: serverStartAdmissionId ? { admissionId: serverStartAdmissionId, at: ctx.occurredAt } : null,
+       // Keep the submit-time seed (submit.ts seedOptimistic) — resetting
+       // here would hide the submit→accept round trip from the timer.
+@@ -427,6 +441,11 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
      }
    })
  
@@ -1056,7 +1271,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..9cb70ad4e0301a8553b1647116b8fd7f
    if (isActiveEvent) {
      // Belt-and-suspenders mirror of the ACTIVE session's per-session
      // clock (the load-bearing mirror is the view-sync flush in
-@@ -629,6 +647,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+@@ -629,6 +648,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
  
      // The view mirrors this runtime only while bound to it (settled-turns.ts).
      noteTurnSettled(sessionId, deps.activeSessionIdRef.current === sessionId)
@@ -1064,25 +1279,350 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..9cb70ad4e0301a8553b1647116b8fd7f
      completeAssistantMessage(
        sessionId,
        finalText,
-@@ -642,6 +661,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+@@ -642,6 +662,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
        typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
      )
  
 +    const scope = delegationSpeechScope(ctx)
 +    const turnId = typeof payload?.turn_id === 'string' ? payload.turn_id : before?.streamTurnId
-+    if (scope && turnId && !before?.interrupted) {
++    if (scope && turnId && turnId === before?.streamTurnId && !before.interrupted) {
 +      noteDelegationSpeechEvent(scope, event, turnId, deps.sessionStateByRuntimeIdRef.current.get(sessionId)?.messages)
 +    }
 +
      // The continuation a pause waited for has ended: sends held for it go now. Interrupted to be continued
      // by its interrupter (session.interrupt `resume`, the first pause or another one): paused, not stopped.
      endContinuedReplyPause(chatOf(ctx, sessionId))
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
+index e3336b144227b98b697c309896dca51a79d74465..c559f0200c21d8f3abb4dfc7f73b337cc192ea3f 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
+@@ -156,6 +156,10 @@ function continuesInterim(finalText: string, existingText: string) {
+   )
+ }
+ 
++function asyncReplyTurn(state: ClientSessionState): string | undefined {
++  return state.streamTurnId === state.streamDelegationReplyTurnId ? state.streamDelegationReplyTurnId : undefined
++}
++
+ function lastTurnPrompt(state: ClientSessionState, sessionId: string) {
+   const responding = state.streamId || state.heartbeatSettledStreamId || state.sawAssistantPayload || state.interimBoundaryPending
+   return state.messages.findLastIndex(
+@@ -390,6 +394,7 @@ export function useMessageStream({
+                   id: streamId,
+                   role: 'assistant',
+                   parts: seed(),
++                  delegationReplyTurnId: asyncReplyTurn(state),
+                   timestamp: occurredAt,
+                   pending: true,
+                   branchGroupId: groupId,
+@@ -887,6 +892,7 @@ export function useMessageStream({
+         }
+ 
+         const streamId = state.streamId
++        const delegationReplyTurnId = asyncReplyTurn(state)
+ 
+         const replaceTextPart = (shown: ChatMessagePart[]) => {
+           // The row being sealed may have been put in the store by something other than this stream.
+@@ -942,6 +948,7 @@ export function useMessageStream({
+               index > lastUserIndex &&
+               message.role === 'assistant' &&
+               !message.hidden &&
++              message.delegationReplyTurnId === delegationReplyTurnId &&
+               chatMessageText(message).replace(/\s+/g, ' ').trim() === normalizedText
+           )
+ 
+@@ -963,6 +970,7 @@ export function useMessageStream({
+               ...nextMessages,
+               {
+                 id: nextStreamMessageId('assistant-interim'),
++                delegationReplyTurnId,
+                 role: 'assistant' as const,
+                 parts: [{ ...assistantTextPart(authoritativeText, occurredAt), completedAt: occurredAt }],
+                 timestamp: occurredAt,
+@@ -1023,6 +1031,7 @@ export function useMessageStream({
+           return terminalState
+         }
+ 
++        const delegationReplyTurnId = asyncReplyTurn(state)
+         const finalText = renderMediaTags(text).trim()
+         // Structured failure from the terminal frame wins over the legacy text
+         // heuristic ("Error: <provider detail>" texts don't match the regexes).
+@@ -1068,6 +1077,7 @@ export function useMessageStream({
+ 
+           return {
+             ...message,
++            delegationReplyTurnId,
+             durableComplete: persistedTurn?.complete === true,
+             persistedTurn: persistedTurn ?? undefined,
+             // A folded bubble can already address its first source row. Keep
+@@ -1136,7 +1146,10 @@ export function useMessageStream({
+         // A projected queued prompt is for the NEXT turn while this response
+         // exists. message.start clears payload/interim ownership so a queued
+         // turn completing without deltas still starts its own occurrence.
+-        const lastUserIndex = lastTurnPrompt(state, sessionId)
++        const lastUserIndex = Math.max(
++          lastTurnPrompt(state, sessionId),
++          prev.findLastIndex(message => Boolean(message.delegationReplyTurnId) && message.delegationReplyTurnId !== delegationReplyTurnId)
++        )
+ 
+         // A redirect reserves its correction row below the live stream without
+         // sealing it, so a still-pending stream row above the last user message
+diff --git a/apps/desktop/src/app/session/hooks/use-session-actions/message-equivalence.ts b/apps/desktop/src/app/session/hooks/use-session-actions/message-equivalence.ts
+index c70264e89b1478f3b607e6b19110c2333cdb8786..5f68518b9bb860d49afa43432af03ac2f4b9cdec 100644
+--- a/apps/desktop/src/app/session/hooks/use-session-actions/message-equivalence.ts
++++ b/apps/desktop/src/app/session/hooks/use-session-actions/message-equivalence.ts
+@@ -30,6 +30,7 @@ const COMPARED_FIELDS = [
+   // A mid-turn bubble learns its send id only from the accepted reply: a refresh must not lose it.
+   'submissionId',
+   'messageUid',
++  'delegationReplyTurnId',
+   'persistedTurn',
+   'durableComplete',
+   'recovered',
+@@ -221,6 +222,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean
+     a.rowId !== b.rowId ||
+     a.submissionId !== b.submissionId ||
+     a.messageUid !== b.messageUid ||
++    a.delegationReplyTurnId !== b.delegationReplyTurnId ||
+     !persistedTurnsEquivalent(a.persistedTurn, b.persistedTurn) ||
+     a.role !== b.role ||
+     a.durableComplete !== b.durableComplete ||
+diff --git a/apps/desktop/src/app/session/hooks/use-session-actions/utils.ts b/apps/desktop/src/app/session/hooks/use-session-actions/utils.ts
+index 85034332b2f1d11d59490a16216c9e0d774c12f7..511934ab7a21202fa314420d4b5f0a40d7b5baba 100644
+--- a/apps/desktop/src/app/session/hooks/use-session-actions/utils.ts
++++ b/apps/desktop/src/app/session/hooks/use-session-actions/utils.ts
+@@ -227,10 +227,21 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
+     return nextMessages
+   }
+ 
++  // A refresh can change display ids and ordinals. Carry voice exclusion only
++  // to the exact same stored assistant text row, never by ordering or prose.
++  const replyRow = (message: ChatMessage) =>
++    message.parts.findLast(part => part.type === 'text')?.sourceRowId ?? message.rowId
++  const delegationReplies = new Map<number, string>()
+   const previousByRoleOrdinal = new Map<string, ChatMessage>()
+   const previousRoleCounts = new Map<string, number>()
+ 
+   for (const message of previousMessages) {
++    if (message.role === 'assistant' && message.delegationReplyTurnId) {
++      const id = replyRow(message)
++      if (id !== undefined) {
++        delegationReplies.set(id, message.delegationReplyTurnId)
++      }
++    }
+     const ordinal = previousRoleCounts.get(message.role) ?? 0
+     previousRoleCounts.set(message.role, ordinal + 1)
+     previousByRoleOrdinal.set(`${message.role}:${ordinal}`, message)
+@@ -238,7 +249,10 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
+ 
+   const nextRoleCounts = new Map<string, number>()
+ 
+-  return nextMessages.map(message => {
++  return nextMessages.map(row => {
++    const id = row.role === 'assistant' && delegationReplies.size ? replyRow(row) : undefined
++    const delegationReplyTurnId = id === undefined ? undefined : delegationReplies.get(id)
++    const message = delegationReplyTurnId ? { ...row, delegationReplyTurnId } : row
+     const ordinal = nextRoleCounts.get(message.role) ?? 0
+     nextRoleCounts.set(message.role, ordinal + 1)
+ 
+diff --git a/apps/desktop/src/app/types.ts b/apps/desktop/src/app/types.ts
+index eaa3c1ff2634df83397d03bd54ba297c92db5b71..4252fcba57027738d316bfb637ce3f755e1bef4d 100644
+--- a/apps/desktop/src/app/types.ts
++++ b/apps/desktop/src/app/types.ts
+@@ -211,6 +211,8 @@ export interface ClientSessionState {
+   /** `turn_id` of the newest message.start (tui_gateway/stream_segments.py): a
+    *  re-sent start of the same turn is not a new occurrence. */
+   streamTurnId?: null | string
++  /** Set only when that start is an async delegation completion. */
++  streamDelegationReplyTurnId?: string
+   /** The owner admission the live turn executes, from its frames' execution stamp (`admission_id`). The in-flight
+    *  journal stores it so a reopen can ask the owner whether that exact execution is still pending. */
+   turnAdmissionId?: null | string
+diff --git a/apps/desktop/src/lib/chat-messages/types.ts b/apps/desktop/src/lib/chat-messages/types.ts
+index 1264a49061955047a1345895dfbe35f12f1a9bbb..e657619276c2d13989a473e20fbbabe99d96ac74 100644
+--- a/apps/desktop/src/lib/chat-messages/types.ts
++++ b/apps/desktop/src/lib/chat-messages/types.ts
+@@ -133,6 +133,8 @@ export type ChatMessage = {
+    *  carries as `turn_id`. A stored card and its replayed start share it even when the
+    *  row id keeps the renderer signature different. */
+   messageUid?: string
++  /** Wire turn id for assistant output from an async delegation completion. */
++  delegationReplyTurnId?: string
+   /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */
+   submissionId?: string
+   /** Every send a batched prompt row holds (`display_metadata.submission_ids`, `submissionId` among
+diff --git a/apps/desktop/src/lib/delegation-late-audio.test.ts b/apps/desktop/src/lib/delegation-late-audio.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8949a970ca29e19440c64a623923ff8f0e134df
+--- /dev/null
++++ b/apps/desktop/src/lib/delegation-late-audio.test.ts
+@@ -0,0 +1,160 @@
++// @vitest-environment jsdom
++import { afterEach, expect, it, vi } from 'vitest'
++
++import { type VoiceLiveHandlers, VoiceLiveSession } from './voice-live'
++
++// GPT-Live's reply plays from a WebRTC track: the vendor's VAD stops it ~0.8 s into a barge-in.
++// The mic's own reading (an uncancelled twin, only when it hears no echo) mutes it locally first.
++
++const handlers: VoiceLiveHandlers = {
++  onClosed: () => undefined,
++  onDelegation: () => undefined,
++  onError: () => undefined
++}
++
++function rig() {
++  const listeners = {
++    message: [] as Array<(event: { data: string }) => void>,
++    track: [] as Array<(event: unknown) => void>
++  }
++  const processors: Array<{ onaudioprocess: ((event: unknown) => void) | null }> = []
++  /** Peak of the remote track's waveform, 0..127, as the speaking probe's analyser reads it. */
++  const remote = { peak: 0 }
++
++  const channel = {
++    addEventListener: (type: string, listener: (event: { data: string }) => void) => {
++      if (type === 'message') {
++        listeners.message.push(listener)
++      }
++    },
++    close: () => undefined,
++    readyState: 'open' as const,
++    send: () => undefined
++  }
++
++  const PeerConnection = class {
++    connectionState = 'new'
++    iceGatheringState = 'complete'
++    localDescription = { sdp: 'v=0\r\n' }
++    addEventListener = (type: string, listener: (event: unknown) => void) => {
++      if (type === 'track') {
++        listeners.track.push(listener)
++      }
++    }
++    addTrack = () => undefined
++    close = () => undefined
++    createDataChannel = () => channel
++    createOffer = async () => ({})
++    setLocalDescription = async () => undefined
++    setRemoteDescription = async () => undefined
++  }
++
++  class FakeAudioContext {
++    readonly sampleRate: number
++    readonly destination = {}
++    readonly currentTime = 0
++    constructor(options?: { sampleRate?: number }) {
++      this.sampleRate = options?.sampleRate ?? 48_000
++    }
++    createMediaStreamSource() {
++      return { connect: () => undefined }
++    }
++    createAnalyser() {
++      return {
++        connect: () => undefined,
++        disconnect: () => undefined,
++        fftSize: 512,
++        frequencyBinCount: 256,
++        getByteTimeDomainData: (buffer: Uint8Array) => buffer.fill(128 + remote.peak)
++      }
++    }
++    createChannelMerger() {
++      return { connect: () => undefined }
++    }
++    createScriptProcessor() {
++      const processor = { connect: () => undefined, disconnect: () => undefined, onaudioprocess: null }
++      processors.push(processor)
++
++      return processor
++    }
++    createGain() {
++      return { connect: () => undefined, gain: { value: 1 } }
++    }
++    close() {
++      return Promise.resolve()
++    }
++  }
++
++  const getUserMedia = async ({ audio }: { audio: MediaTrackConstraints }) => {
++    const track = {
++      enabled: true,
++      getSettings: () => ({ echoCancellation: audio.echoCancellation }),
++      stop: () => undefined
++    }
++
++    return { getAudioTracks: () => [track], getTracks: () => [track] }
++  }
++
++  vi.stubGlobal('RTCPeerConnection', PeerConnection)
++  vi.stubGlobal('AudioContext', FakeAudioContext)
++  vi.stubGlobal('MediaStream', class {})
++  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
++  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
++  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
++  Object.defineProperty(window, 'hermesDesktop', {
++    configurable: true,
++    value: { api: async () => ({ ok: true, session: { id: 'test-call' }, transport: { sdp: 'answer', type: 'answer' } }) }
++  })
++
++  /** ~100 ms: one mic frame on each capture (cancelled, uncancelled twin) and one probe read. */
++  const step = (cancelled: number, uncancelled: number) => {
++    processors.at(-1)?.onaudioprocess?.({
++      inputBuffer: {
++        getChannelData: (index: number) => new Float32Array(1_600).fill(index === 0 ? cancelled : uncancelled)
++      }
++    })
++    vi.advanceTimersByTime(100)
++  }
++
++  return { listeners, processors, remote, step }
++}
++
++afterEach(() => {
++  vi.useRealTimers()
++  vi.unstubAllGlobals()
++  vi.restoreAllMocks()
++  Reflect.deleteProperty(window, 'hermesDesktop')
++  Reflect.deleteProperty(window.navigator, 'mediaDevices')
++})
++
++it('keeps late completion audio muted after a pre-audio cancellation', async () => {
++  const call = rig()
++  const session = new VoiceLiveSession(handlers)
++  await session.start([])
++  await vi.waitFor(() => expect(call.processors).toHaveLength(1))
++  vi.useFakeTimers()
++  try {
++    call.listeners.track.forEach(listener => listener({ track: {} }))
++    for (let frame = 0; frame < 7; frame += 1) call.step(0, 0)
++    session.speak(null, 'Synthetic completion')
++    session.cancelDelegationSpeech()
++    expect(session.audio.muted).toBe(true)
++    for (let frame = 0; frame < 60; frame += 1) call.step(0, 0)
++    call.remote.peak = 40
++    call.step(0, 0)
++    expect(session.audio.muted).toBe(true)
++    // Remain muted for that burst, then allow the next reading in the same call.
++    for (let frame = 0; frame < 8; frame += 1) call.step(0, 0)
++    expect(session.audio.muted).toBe(true)
++    call.remote.peak = 0
++    for (let frame = 0; frame < 8; frame += 1) call.step(0, 0)
++    expect(session.audio.muted).toBe(false)
++    expect(session.delegationSpeechReady()).toBe(true)
++    session.speak('test-request', 'A later legitimate reading')
++    call.remote.peak = 40
++    call.step(0, 0)
++    expect(session.audio.muted).toBe(false)
++  } finally {
++    session.close()
++  }
++})
 diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0082da0bff344cd5e2616a3071197da837fe614
+index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b724d7b93d5
 --- /dev/null
 +++ b/apps/desktop/src/lib/delegation-replies.ts
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,94 @@
 +import type { GatewayEvent } from '@hermes/shared'
 +
 +import { type ChatMessage, lastTextPartText } from '@/lib/chat-messages'
@@ -1134,16 +1674,9 @@ index 0000000000000000000000000000000000000000..f0082da0bff344cd5e2616a3071197da
 +      return
 +    }
 +
-+    const card = messages.findLastIndex(
-+      message => message.messageUid === turnId && message.asyncResultKind === 'delegation'
-+    )
-+    if (card < 0) {
-+      return
-+    }
-+    // The committed transcript, not the card's raw text or any interim segment.
-+    const reply = messages.at(-1)
++    // The committed assistant row with this wire id, not the last row in chat.
++    const reply = messages.findLast(message => message.delegationReplyTurnId === turnId)
 +    if (
-+      messages.length - 1 <= card ||
 +      reply?.role !== 'assistant' ||
 +      reply.hidden ||
 +      reply.pending ||
@@ -1201,57 +1734,204 @@ index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..ca26723af953db2b7cca72e1a32d594c
    /** A result Gemini says aloud, word for word, once there is a quiet moment. */
    speak(_delegationId: null | string, content: string): void {
      const chunks = chunkForCommentary(content)
+diff --git a/apps/desktop/src/lib/realtime-socket-live.test.ts b/apps/desktop/src/lib/realtime-socket-live.test.ts
+index b42572ff27701505c11a54c432bd026ad776ee2e..b1fd17f1bffd16972952ae1d3c5b7c320d8a3561 100644
+--- a/apps/desktop/src/lib/realtime-socket-live.test.ts
++++ b/apps/desktop/src/lib/realtime-socket-live.test.ts
+@@ -556,6 +556,30 @@ describe('RealtimeSocketLiveSession (Grok Voice)', () => {
+     session.close()
+   })
+ 
++  it('keeps stale audio from a cancelled completion muted after the next reply starts', async () => {
++    const clock = playbackClock()
++    installApi('')
++    const { session, socket } = await connect()
++    clock.install()
++    const audio = (responseId: string) => socket.receive({
++      content_index: 0, delta: ONE_SECOND, item_id: responseId, response_id: responseId, type: 'response.output_audio.delta'
++    })
++    try {
++      session.speak(null, 'Cancelled completion.')
++      socket.receive({ response: { id: 'cancelled' }, type: 'response.created' })
++      session.cancelDelegationSpeech()
++      socket.receive({ response: { id: 'cancelled', status: 'completed' }, type: 'response.done' })
++      session.speak(null, 'Fresh completion.')
++      socket.receive({ response: { id: 'fresh' }, type: 'response.created' })
++      audio('cancelled')
++      expect(clock.started).toBe(0)
++      audio('fresh')
++      expect(clock.started).toBe(1)
++    } finally {
++      session.close()
++    }
++  })
++
+   it('a slow acknowledged reply keeps the slot until its own response.done', async () => {
+     vi.useFakeTimers()
+ 
 diff --git a/apps/desktop/src/lib/realtime-socket-live.ts b/apps/desktop/src/lib/realtime-socket-live.ts
-index e4eb248c7d691cc336fa2a3ba9f31d2e6f92628c..e2d2d222802f147d4c8de894831cb857a9e9a39f 100644
+index e4eb248c7d691cc336fa2a3ba9f31d2e6f92628c..66605c72acfc7b62aef45af74276f9251adb6ca0 100644
 --- a/apps/desktop/src/lib/realtime-socket-live.ts
 +++ b/apps/desktop/src/lib/realtime-socket-live.ts
-@@ -133,6 +133,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+@@ -4,7 +4,7 @@ import { base64FromBytes, float32ToPcm16 } from './live-pcm'
+ import { openRealtimeMic, type RealtimeMic } from './realtime-socket-mic'
+ import { RealtimePlayback } from './realtime-socket-playback'
+ import { CompletedToolCalls, type FunctionCallItem, parseArgs, TOOL_ACTIONS } from './realtime-socket-tool-calls'
+-import { ResponseTurns, type TurnKind } from './realtime-socket-turns'
++import { type DelegationReading, ResponseTurns, type TurnKind } from './realtime-socket-turns'
+ import {
+   closeReason,
+   REALTIME_SOCKET_VENDORS,
+@@ -133,6 +133,8 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
    private finalized = false
    private configured = false
    private muted = false
-+  private dropRelayedAudio = false
++  private delegationReading?: DelegationReading
++  private playingReading?: DelegationReading
    private startedAt = 0
    private greeting = ''
    private transcript: LiveTranscriptFragment[] = []
-@@ -561,6 +562,9 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+@@ -561,12 +563,19 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
    }
  
    private onAudio(event: RealtimeServerEvent): void {
-+    if (this.dropRelayedAudio && this.turns.relayed(event.response_id)) {
++    const reading = this.turns.readingForResponse(event.response_id)
++    if (reading?.cancelled) {
 +      return
 +    }
      const audio = event.delta ?? event.audio ?? ''
  
      if (event.item_id && audio) {
-@@ -582,12 +586,23 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+       this.spokenItem(event.item_id).audioMs += pcm16Ms(audio)
+     }
+ 
++    if (audio) {
++      this.playingReading = reading
++    }
+     this.playback.play(audio, String(event.item_id ?? ''), Number(event.content_index ?? 0))
+   }
+ 
+@@ -582,9 +591,28 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
    }
  
    /** Hermes' reply, spoken word for word as it streams. */
+-  speak(_delegationId: null | string, content: string): void {
 +  delegationSpeechReady(): boolean {
 +    return this.turns.canStartTurn()
 +  }
 +
-   speak(_delegationId: null | string, content: string): void {
-+    this.dropRelayedAudio = false
++  speak(delegationId: null | string, content: string): void {
++    const reading = delegationId === null ? { cancelled: false } : undefined
++    if (reading) {
++      this.delegationReading = reading
++    }
      for (const chunk of chunkForCommentary(content)) {
-       this.turns.speak(chunk, true)
+-      this.turns.speak(chunk, true)
++      this.turns.speak(chunk, true, reading)
++    }
++  }
++
++  cancelDelegationSpeech(): void {
++    const reading = this.delegationReading
++    if (reading) {
++      this.delegationReading = undefined
++      this.turns.dropReading(reading)
++      if (this.playingReading === reading) {
++        this.playback.flush()
++      }
      }
    }
  
-+  cancelDelegationSpeech(): void {
-+    this.dropRelayedAudio = true
-+    this.turns.dropRelayed()
-+    this.playback.flush()
-+  }
-+
-   dropQueuedSpeech(): void {
-     this.turns.dropRelayed()
-   }
 diff --git a/apps/desktop/src/lib/realtime-socket-turns.ts b/apps/desktop/src/lib/realtime-socket-turns.ts
-index 021d072add171ad3b11f6c7721c1a347460ca3ed..13de9757f2071f4a91d6cfd7be4662f364a5edeb 100644
+index 021d072add171ad3b11f6c7721c1a347460ca3ed..f31677f4634f4a8f93617186d5e2427071828641 100644
 --- a/apps/desktop/src/lib/realtime-socket-turns.ts
 +++ b/apps/desktop/src/lib/realtime-socket-turns.ts
-@@ -245,7 +245,7 @@ export class ResponseTurns {
+@@ -12,6 +12,10 @@ const USER_TURN_SETTLE_MS = 1_500
+ export type TurnKind = 'close' | 'nudge' | 'progress'
+ 
+ /** A turn waiting for the slot: `run` sends its instruction and asks for its response together. */
++export interface DelegationReading {
++  cancelled: boolean
++}
++
+ interface DeferredTurn {
+   kind: TurnKind
+   run: () => void
+@@ -39,10 +43,12 @@ export class ResponseTurns {
+   private slot: 'active' | 'free' | 'requested' = 'free'
+   private activeResponseId = ''
+   private ackTimer: number | undefined = undefined
+-  private readonly speechQueue: Array<{ relayed: boolean; text: string }> = []
++  private readonly speechQueue: Array<{ relayed: boolean; text: string; reading?: DelegationReading }> = []
+   /** The response being asked for reads out text Hermes handed over, and the responses that did. */
+   private requestingRelayed = false
+   private readonly relayedResponses = new Set<string>()
++  private requestingReading?: DelegationReading
++  private readonly responseReadings = new Map<string, DelegationReading>()
+   /** Turns started one at a time, in order, once the slot is free and the user is not talking. */
+   private readonly deferred: DeferredTurn[] = []
+   private userSpeaking = false
+@@ -77,9 +83,25 @@ export class ResponseTurns {
+     return this.relayedResponses.has(responseId || this.activeResponseId)
+   }
+ 
++  readingForResponse(responseId?: string): DelegationReading | undefined {
++    return this.responseReadings.get(responseId || this.activeResponseId)
++  }
++
++  dropReading(reading: DelegationReading): void {
++    reading.cancelled = true
++    const kept = this.speechQueue.filter(entry => entry.reading !== reading)
++    this.speechQueue.splice(0, this.speechQueue.length, ...kept)
++  }
++
+   responseCreated(responseId: string): void {
+     window.clearTimeout(this.ackTimer)
+ 
++    if (this.requestingReading && responseId && !this.responseReadings.has(responseId)) {
++      // Keep cancelled response identities for the life of this socket; a later
++      // speak or response.done cannot make a delayed frame audible again.
++      this.responseReadings.set(responseId, this.requestingReading)
++    }
++    this.requestingReading = undefined
+     if (this.slot === 'requested' && this.requestingRelayed && responseId) {
+       this.relayedResponses.add(responseId)
+ 
+@@ -147,7 +169,7 @@ export class ResponseTurns {
+   /** The reply's next sentence in the voice. A new one would cut off the one still being spoken,
+    *  and a second response is refused while one runs, so each waits for the last. `relayed`: the
+    *  text is Hermes' (its answer), not a line of the voice's own (the greeting). */
+-  speak(text: string, relayed = false): void {
++  speak(text: string, relayed = false, reading?: DelegationReading): void {
+     const trimmed = text.trim()
+ 
+     if (!trimmed) {
+@@ -162,12 +184,12 @@ export class ResponseTurns {
+     }
+ 
+     if (!this.canStartTurn() || this.speechQueue.length > 0) {
+-      this.speechQueue.push({ relayed, text: trimmed })
++      this.speechQueue.push({ relayed, text: trimmed, reading })
+ 
+       return
+     }
+ 
+-    this.sayLine(trimmed, relayed)
++    this.sayLine(trimmed, relayed, reading)
+   }
+ 
+   /** Ask the model for a turn now, or once the slot is free and the user is not talking. `note`
+@@ -223,7 +245,8 @@ export class ResponseTurns {
+     this.deferred.splice(0, this.deferred.length, ...kept)
+   }
+ 
+-  private reserveSlot(relayed = false): void {
++  private reserveSlot(relayed = false, reading?: DelegationReading): void {
++    this.requestingReading = reading
+     this.requestingRelayed = relayed
+     this.slot = 'requested'
+     this.activeResponseId = ''
+@@ -245,7 +268,7 @@ export class ResponseTurns {
    }
  
    /** Whether a turn of ours may start now: the slot is free and the user neither talks nor awaits an answer. */
@@ -1260,6 +1940,27 @@ index 021d072add171ad3b11f6c7721c1a347460ca3ed..13de9757f2071f4a91d6cfd7be4662f3
      return this.slot === 'free' && !this.userSpeaking && this.userTurn === 'idle'
    }
  
+@@ -259,7 +282,7 @@ export class ResponseTurns {
+     const queued = this.speechQueue.shift()
+ 
+     if (queued) {
+-      this.sayLine(queued.text, queued.relayed)
++      this.sayLine(queued.text, queued.relayed, queued.reading)
+ 
+       return
+     }
+@@ -267,9 +290,9 @@ export class ResponseTurns {
+     this.deferred.shift()?.run()
+   }
+ 
+-  private sayLine(text: string, relayed: boolean): void {
++  private sayLine(text: string, relayed: boolean, reading?: DelegationReading): void {
+     // Each line runs as one full response (created → done); it holds the slot from now.
+-    this.reserveSlot(relayed)
++    this.reserveSlot(relayed, reading)
+     this.io.say(text)
+   }
+ }
 diff --git a/apps/desktop/src/lib/voice-live-commentary.ts b/apps/desktop/src/lib/voice-live-commentary.ts
 index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f440289a90386 100644
 --- a/apps/desktop/src/lib/voice-live-commentary.ts
@@ -1276,7 +1977,7 @@ index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f4402
     *  the hand-off's id, which `onStarted` / `onAbandoned` report it by. */
    say(delegationId: null | string, content: string): number {
 diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
-index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..21f31140ec0b33aaa13cc347a56e5383baf2b6f7 100644
+index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..6bec36ee5edb78cb90e8e3a159c09f574b6a2b30 100644
 --- a/apps/desktop/src/lib/voice-live.ts
 +++ b/apps/desktop/src/lib/voice-live.ts
 @@ -214,6 +214,9 @@ export interface VoiceLiveTransport {
@@ -1289,25 +1990,27 @@ index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..21f31140ec0b33aaa13cc347a56e5383
    /** Say one short "still working" line now, from the latest status note (null: none yet). */
    progress(delegationId: null | string, note: null | string): void
    /** The start of a long answer was spoken: close it in a sentence or two and point to the chat. */
-@@ -572,6 +575,8 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -572,6 +575,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
    private audioContext: null | AudioContext = null
    private lastSpeaking = false
    private micMuted = false
-+  private suppressDelegationSpeech = false
++  /** GPT-Live has a shared, untagged output track. Keep a cancelled hand-off
++   *  muted until its output has actually arrived and drained. */
++  private delegationReading: { id: number; audioStarted: boolean; cancelled: boolean } | null = null
 +  private inputSpeechAt = 0
    /** Reads the user talking over the voice off an uncancelled twin of the mic (voice-talk-over). */
    private talkOverTap: null | TalkOverTap = null
    /** The voice muted in place (locally: GPT-Live's own cut still truncates its reply) the moment
-@@ -580,7 +585,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -580,7 +587,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     *  words GPT-Live kept talking through (a backchannel). */
    private readonly talkOver = new TalkOverHold(silenced => {
      // Hung up: the voice stays silent whatever the hold says.
 -    this.audio.muted = silenced || this.hangingUp
-+    this.audio.muted = silenced || this.hangingUp || this.suppressDelegationSpeech
++    this.audio.muted = silenced || this.hangingUp || Boolean(this.delegationReading?.cancelled)
    })
    /** The user hung up: terminal for media. Set before any release starts; every unmute path and
     *  every late capture checks it. */
-@@ -712,6 +717,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -712,6 +719,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
      this.handlers.onMicStream?.(microphone)
      const tapIO = {
        muted: () => this.micMuted,
@@ -1315,36 +2018,59 @@ index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..21f31140ec0b33aaa13cc347a56e5383
        onTalkOver: () => {
          if (!this.hangingUp && !this.finalized) {
            this.talkOver.heard()
-@@ -849,6 +855,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -837,7 +845,11 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+         const loud = peak > 6
+         quietFrames = loud ? 0 : quietFrames + 1
+ 
++        const reading = this.delegationReading
+         if (loud) {
++          if (reading) {
++            reading.audioStarted = true
++          }
+           this.commentary.voiceHeard()
+         }
+         const speaking = loud || quietFrames < 4
+@@ -849,6 +861,12 @@ export class VoiceLiveSession implements VoiceLiveTransport {
  
          // The reply the user talked over was cut (or ended): what comes next is heard.
          if (!speaking) {
-+          if (this.suppressDelegationSpeech && this.commentary.idle) {
-+            this.suppressDelegationSpeech = false
++          // Quiet alone is not evidence that an unseen reading was cut. The
++          // commentary start timeout is a queue hint, not a media boundary.
++          if (reading?.audioStarted && (reading.cancelled || this.commentary.idle)) {
++            this.delegationReading = null
 +            this.audio.muted = this.hangingUp || this.talkOver.silenced
 +          }
            this.talkOver.release()
          }
        }, 100)
-@@ -1006,6 +1016,18 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -1006,8 +1024,26 @@ export class VoiceLiveSession implements VoiceLiveTransport {
  
    /** A result the voice should say aloud (GPT-Live is trained to paraphrase it; the persona's
     *  result policy asks for it as given): what it says next is that result. */
 +  delegationSpeechReady(): boolean {
-+    return this.commentary.idle && !this.suppressDelegationSpeech && Date.now() - this.inputSpeechAt >= 900
++    return this.commentary.idle && !this.delegationReading?.cancelled && Date.now() - this.inputSpeechAt >= 900
 +  }
 +
 +  cancelDelegationSpeech(): void {
-+    if (!this.commentary.idle) {
-+      this.suppressDelegationSpeech = true
++    const reading = this.delegationReading
++    if (reading && !reading.cancelled) {
++      reading.cancelled = true
 +      this.audio.muted = true
-+      this.commentary.clear()
++      this.commentary.drop([reading.id])
 +    }
 +  }
 +
    speak(delegationId: null | string, content: string): number {
-     return this.commentary.say(delegationId, content)
+-    return this.commentary.say(delegationId, content)
++    const id = this.commentary.say(delegationId, content)
++    // Only the patch's unsolicited hand-offs have no live delegation id.
++    if (delegationId === null && !this.delegationReading?.cancelled) {
++      this.delegationReading = { id, audioStarted: false, cancelled: false }
++    }
++    return id
    }
+ 
+   dropQueuedSpeech(ids?: readonly number[]): void {
 diff --git a/apps/desktop/src/lib/voice-talk-over.ts b/apps/desktop/src/lib/voice-talk-over.ts
 index 7ad37ecea137db0564e229e2df15c70ce13a328f..eeab00c17f49ac0065ecd65ba96eb8bafe437c67 100644
 --- a/apps/desktop/src/lib/voice-talk-over.ts
