@@ -1,15 +1,15 @@
 # Hermes: speak async subagent replies during a voice call
 
-A subagent finishing in the background can start a new Hermes turn. Its reply appears in chat in every mode. Only a **Chained** call queues the final visible reply for speech; it does not read the completion card or send another prompt. The queue waits for a quiet moment, and mute, hang-up, chat changes and reconnect discard stale entries. A shared claim prevents two windows from reading the same reply; Webapp playback falls back to text if browser locking or storage is unavailable. Manual read-aloud remains available.
+A subagent finishing in the background can start a new Hermes turn. The full final reply always appears in chat. Supported calls wait for detected quiet, then hand the reply over once; they don't read the completion card or send a new Hermes prompt. Mute, hang-up, chat changes and reconnect discard waiting entries. Live handoff stays text-only if browser locking or storage cannot safely prevent two windows from speaking. Manual read-aloud remains available.
 
-| Voice mode | Subagent reply | Why |
+| Voice mode | Subagent reply | How |
 | --- | --- | --- |
-| Chained | Text + speech | Hermes sends the reply to its existing text-to-speech player. |
-| GPT-Live | Text only | Hermes can't reliably tell that someone is already speaking before it hands over the reply. |
-| Gemini Live | Text only | If the provider starts a turn but never signals that it ended, later Hermes replies can stay queued. |
-| Realtime (Grok / ElevenLabs) | Text only | If the provider acknowledges a reading but never marks it done, later Hermes replies can stay queued. |
+| Chained | Text + speech | Existing Hermes text-to-speech player. |
+| Gemini Live | Text + speech | Existing Gemini Live reply path. |
+| GPT-Live | Text + speech | Existing GPT-Live reply path. |
+| Realtime (Grok / ElevenLabs) | Text only | No handoff to the live model; ordinary speech is unchanged. |
 
-Ordinary live replies still use the upstream provider path. The live voice model can reword them, and an interruption before the first audio may not stop a reply from starting late. Neither limit is a reason to withhold the full written reply.
+The live model may reword the reply. An unsolicited update can coincide with the start of speech more often than an answer to a question, even after waiting for detected quiet. See [known voice limits](KNOWN_ISSUES.md) and the [Webapp deployment handoff](DEPLOYMENT.md).
 
 **Supported source:** Hermes Agent **1.1.2**, upstream commit `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The patch matches the Docker install stamp and the public checkout at that commit. The target's source files must also match `baseline.json` byte for byte. No settings, data or compiled assets are patched. The Hermes source in the patch is MIT-licensed; see `LICENSE`.
 
@@ -33,7 +33,7 @@ Use Node 26 and Hermes's pinned pnpm 12.15.0. From the **full Hermes Git checkou
 ```sh
 pnpm install --frozen-lockfile --filter hermes... --filter ./tests-js --filter ./apps/bootstrap-installer
 cd apps/desktop
-pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/app/session/hooks/use-session-actions src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=3
+pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/app/session/hooks/use-session-actions src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=2
 pnpm run typecheck
 pnpm run build:webapp
 ```

@@ -341,7 +341,7 @@ index 4519407080baa9ae106ed8ae130ed8cc105f3970..0f8b307a5088810029dcaa2479e34c27
  
  vi.mock('@/store/notifications', () => ({
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
-index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..9ef754a150222ad7c28e0cb34b03652955d0b687 100644
+index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895ed04cf0b2 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 @@ -28,6 +28,7 @@ import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversatio
@@ -360,15 +360,16 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..9ef754a150222ad7c28e0cb34b036529
  import { useVoiceConversation } from './use-voice-conversation'
  import { useVoiceLiveConversation } from './use-voice-live-conversation'
  import { chatLiveHistory } from './use-voice-live-prewarm'
-@@ -658,6 +660,21 @@ export function useComposerVoice({
+@@ -658,6 +660,22 @@ export function useComposerVoice({
      wordsStore: chainedConversation.liveTranscript
    }
    const conversation = liveEngineActive ? liveConversation : chainedView
 +  const callPin = callOwnerRef.current
 +  useDelegationReplyQueue({
 +    active: voiceConversationActive,
-+    cancel: chainedConversation.cancelDelegationReply,
-+    muted: chainedConversation.muted,
++    cancel: liveEngineActive ? undefined : chainedConversation.cancelDelegationReply,
++    muted: conversation.muted,
++    liveConnection: liveConversation.delegationReplyConnection,
 +    engine: activeLiveMode,
 +    scope: callPin && sessionId ? {
 +      connectionId: callPin.resolved.connectionId ?? 'local',
@@ -376,18 +377,18 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..9ef754a150222ad7c28e0cb34b036529
 +      sessionId
 +    } : null,
 +    ownerHeld: () => Boolean(callPin && callOwnerRef.current === callPin && voiceOwnerPinHeld(voiceActionHost, callPin)),
-+    ready: chainedConversation.delegationReplyReady,
-+    play: chainedConversation.playDelegationReply
++    ready: conversation.delegationReplyReady,
++    play: conversation.playDelegationReply
 +  })
  
    useEffect(() => {
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391ffeea14f
+index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4dfb69c35ac
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,255 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
@@ -431,10 +432,11 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +
 +const tick = () =>
 +  act(async () => {
-+    await vi.advanceTimersByTimeAsync(300)
++    await vi.advanceTimersByTimeAsync(750)
 +  })
 +function mount(mode: string | null = null) {
 +  let quiet = true
++  let call = {}
 +  const ready = () => quiet
 +  const play = vi.fn(() => {
 +    quiet = false
@@ -446,6 +448,7 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +      useDelegationReplyQueue({
 +        active,
 +        engine,
++        liveConnection: () => call,
 +        muted,
 +        scope: route,
 +        ownerHeld,
@@ -457,6 +460,7 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +  return {
 +    ...hook,
 +    play,
++    replaceCall: () => { call = {} },
 +    setQuiet: (next: boolean) => {
 +      quiet = next
 +    }
@@ -465,6 +469,8 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +
 +beforeEach(() => {
 +  vi.useFakeTimers()
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn(async (_key, body) => body()) } })
++  window.localStorage.clear()
 +  vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn() })
 +  claims.clear()
 +  socket.state = 'open'
@@ -472,6 +478,7 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +})
 +afterEach(() => {
 +  cleanup()
++  Reflect.deleteProperty(navigator, 'locks')
 +  vi.unstubAllGlobals()
 +  vi.useRealTimers()
 +})
@@ -497,7 +504,66 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +  expect(h.play).toHaveBeenCalledTimes(2)
 +})
 +
-+it.each(['gpt-live', 'gemini-live', 'grok-live', 'elevenlabs-live'])('%s leaves no queue or claims for the next chained call', async engine => {
++it.each(['gemini-live', 'gpt-live'])('%s admits two finals once, waiting for the floor and across windows', async engine => {
++  const first = mount(engine)
++  const second = mount(engine)
++  first.setQuiet(false)
++  second.setQuiet(false)
++  emit('first')
++  emit('first')
++  emit('second')
++  emit('wrong-profile', { ...scope, profile: 'other' })
++  emit('wrong-chat', { ...scope, sessionId: 'other' })
++  await tick()
++  expect(navigator.locks.request).not.toHaveBeenCalled()
++  first.setQuiet(true)
++  await tick()
++  expect(first.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'first' }))
++  first.setQuiet(true)
++  await tick()
++  expect(first.play).toHaveBeenCalledTimes(2)
++  second.setQuiet(true)
++  await tick()
++  expect(second.play).not.toHaveBeenCalled()
++})
++
++it.each(['gemini-live', 'gpt-live'])('%s never hands a waiting reply to a reconnected provider call', async engine => {
++  const h = mount(engine)
++  h.setQuiet(false)
++  emit('before-reconnect')
++  await tick()
++  h.replaceCall()
++  h.setQuiet(true)
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  emit('after-reconnect')
++  await tick()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'after-reconnect' }))
++})
++
++it('does not hand off a repeated final received late by a second live window', async () => {
++  const first = mount('gemini-live')
++  emit('late-duplicate')
++  await tick()
++  expect(first.play).toHaveBeenCalledTimes(1)
++  first.unmount()
++  await act(async () => { await vi.advanceTimersByTimeAsync(121_000) })
++  const second = mount('gemini-live')
++  emit('late-duplicate')
++  await tick()
++  expect(second.play).not.toHaveBeenCalled()
++})
++
++it('fails closed in live Webapp even if its ambient bridge would claim per tab', async () => {
++  Reflect.deleteProperty(navigator, 'locks')
++  const h = mount('gemini-live')
++  emit('unclaimed-live')
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  expect(claims.size).toBe(0)
++})
++
++it.each(['grok-live', 'elevenlabs-live'])('%s leaves no queue or claims for the next chained call', async engine => {
 +  const h = mount(engine)
 +  emit('live-completion')
 +  await tick()
@@ -515,8 +581,10 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'live-completion' }))
 +})
 +
-+it.each(['mute', 'hang-up', 'chat switch', 'reconnect'])('drops a waiting reply on %s', async why => {
-+  const h = mount()
++it.each([null, 'gemini-live', 'gpt-live'].flatMap(engine =>
++  ['mute', 'hang-up', 'chat switch', 'profile switch', 'reconnect'].map(why => [engine, why] as const)
++))('%s drops a waiting reply on %s', async (engine, why) => {
++  const h = mount(engine)
 +  h.setQuiet(false)
 +  emit('private')
 +  await tick()
@@ -529,9 +597,10 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +  } else {
 +    h.rerender({
 +      active: why !== 'hang-up',
-+      engine: null,
++      engine,
 +      muted: why === 'mute',
-+      route: why === 'chat switch' ? { ...scope, sessionId: 'chat-b' } : scope
++      route: why === 'chat switch' ? { ...scope, sessionId: 'chat-b' } :
++        why === 'profile switch' ? { ...scope, profile: 'other' } : scope
 +    })
 +  }
 +  h.setQuiet(true)
@@ -568,6 +637,7 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +})
 +
 +it('stays silent if this browser cannot secure a cross-window claim', async () => {
++  Reflect.deleteProperty(navigator, 'locks')
 +  vi.stubGlobal('hermesDesktop', {})
 +  const h = mount()
 +  emit('unclaimed')
@@ -576,10 +646,10 @@ index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc3bf634aa
+index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cbb01bb92d
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,183 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
 +import { type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
@@ -591,6 +661,7 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +  active: boolean
 +  cancel?: () => void
 +  engine?: string | null
++  liveConnection?: () => object | null
 +  muted: boolean
 +  scope: DelegationSpeechScope | null
 +  ownerHeld: () => boolean
@@ -600,16 +671,30 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +
 +const RETRY_MS = 150
 +const CLAIM_TTL_MS = 120_000
++const LIVE_QUIET_WAIT_MS = 600
++// Discard a background update rather than announcing it long after the conversation moved on.
++const LIVE_MAX_WAIT_MS = 90_000
 +
-+/** Electron's existing speech claim; browser tabs instead share a short-lived,
-+ * origin-local claim (only an opaque wire turn id, never reply text). */
-+async function claimReply(turnId: string): Promise<boolean> {
++/** Live speech needs a durable same-origin claim. A second window can receive the
++ * same wire turn well after an ambient claim would expire. Store only its opaque key. */
++async function claimReply(turnId: string, live: boolean): Promise<boolean> {
 +  const key = `speak:delegation:${turnId}`
-+  if (typeof window.hermesDesktop?.claimAmbientCue === 'function') {
++  // The Webapp ambient bridge can fall back to per-tab claims. Live speech must fail closed.
++  if (!live && typeof window.hermesDesktop?.claimAmbientCue === 'function') {
 +    return ownsAmbientCue(key)
 +  }
 +  if (!navigator.locks) {
 +    return false // Do not play an unsolicited reply without a cross-window claim.
++  }
++  if (live) {
++    const claimKey = `hermes.liveDelegationSpeechClaim:${turnId}`
++    return navigator.locks.request(claimKey, () => {
++      if (window.localStorage.getItem(claimKey) !== null) {
++        return false
++      }
++      window.localStorage.setItem(claimKey, '1')
++      return true
++    })
 +  }
 +  return navigator.locks.request('hermes:delegation-speech-claims', () => {
 +    const storageKey = 'hermes.delegationSpeechClaims'
@@ -637,8 +722,8 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +  const sessionId = scope?.sessionId
 +
 +  useLayoutEffect(() => {
-+    // Live transports share their audio with normal replies. Do not even watch or claim there.
-+    if (!active || engine != null || muted || !connectionId || !profile || !sessionId) {
++    const liveEngine = engine === 'gemini-live' || engine === 'gpt-live'
++    if (!active || (!liveEngine && engine != null) || muted || !connectionId || !profile || !sessionId) {
 +      return
 +    }
 +
@@ -650,6 +735,7 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +      return (
 +        current.active &&
 +        !current.muted &&
++        current.engine === engine &&
 +        current.scope?.connectionId === connectionId &&
 +        current.scope.profile === profile &&
 +        current.scope.sessionId === sessionId &&
@@ -658,7 +744,7 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +      )
 +    }
 +    const cancelPlayback = latest.current.cancel
-+    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean | 'pending' }[] = []
++    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean | 'pending'; call?: object; received: number }[] = []
 +    const seen = new Set<string>()
 +    let timer: number | undefined
 +    let live = true
@@ -670,12 +756,17 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +        timer = undefined
 +        return
 +      }
-+      if (!live || !held() || entry.claim === 'pending' || !latest.current.ready()) {
++      if (liveEngine && (Date.now() - entry.received >= LIVE_MAX_WAIT_MS || entry.call !== latest.current.liveConnection?.())) {
++        queue.shift()
++        return
++      }
++      if (!live || !held() || entry.claim === 'pending' || !latest.current.ready() ||
++          (liveEngine && Date.now() - entry.received < LIVE_QUIET_WAIT_MS)) {
 +        return
 +      }
 +      if (entry.claim === undefined) {
 +        entry.claim = 'pending'
-+        void claimReply(entry.reply.turnId)
++        void claimReply(entry.reply.turnId, liveEngine)
 +          .catch(() => false)
 +          .then(owned => {
 +            if (!live || queue[0] !== entry) {
@@ -695,11 +786,15 @@ index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc
 +      if (!held() || seen.has(reply.turnId)) {
 +        return
 +      }
++      const call = liveEngine ? latest.current.liveConnection?.() : undefined
++      if (liveEngine && !call) {
++        return
++      }
 +      seen.add(reply.turnId)
-+      if (seen.size > 128) {
++      if (!liveEngine && seen.size > 128) {
 +        seen.delete(seen.values().next().value!)
 +      }
-+      queue.push({ reply })
++      queue.push({ reply, call: call ?? undefined, received: Date.now() })
 +      timer ??= window.setInterval(pump, RETRY_MS)
 +    })
 +    const clear = () => {
@@ -892,6 +987,115 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +
 +  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
  }
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
+index 4bc3655feb2dedbf654819d537406ca8cd19d08f..bc2cc5b82d4a61204707d8e5331380652f2cf933 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
+@@ -63,6 +63,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
+   return {
+     ...actual,
+     VoiceLiveSession: class {
++      replyConnection = {}
++      replyFloorReady = true
+       activeDelegationId: null | string = null
+       close = vi.fn()
+       connected = true
+@@ -92,6 +94,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
+ 
+ vi.mock('@/lib/gemini-live', () => ({
+   GeminiLiveSession: class {
++    replyConnection = {}
++    replyFloorReady = true
+     activeDelegationId: null | string = null
+     close = vi.fn()
+     connected = true
+@@ -187,6 +191,50 @@ function resetToasts() {
+   transport.context = []
+ }
+ 
++describe('Async reply handoff', () => {
++  afterEach(() => {
++    cleanup()
++    vi.useRealTimers()
++  })
++
++  it.each(['gemini-live', 'gpt-live'] as const)('%s uses the ordinary speak path after the detected floor is quiet', async mode => {
++    vi.useFakeTimers()
++    const hook = renderHook(() => useVoiceLiveConversation({
++      busy: false,
++      consumePendingResponse: vi.fn(),
++      enabled: true,
++      mode,
++      onSubmit: vi.fn(),
++      pendingResponse: () => null,
++      seedHistory: () => []
++    }))
++    await act(async () => { await hook.result.current.start() })
++    const h = (mode === 'gemini-live' ? transport.geminiHandlers : transport.handlers).at(-1)!
++    const session = transport.sessions.at(-1)!
++    const play = () => hook.result.current.playDelegationReply({ text: 'The check passed.' })
++    act(() => h.onUserSpeaking?.(true))
++    expect(play()).toBe(false)
++    act(() => h.onUserSpeaking?.(false))
++    act(() => vi.advanceTimersByTime(1_499))
++    expect(play()).toBe(false)
++    act(() => vi.advanceTimersByTime(1))
++    expect(play()).toBe(true)
++    expect(session.speak).toHaveBeenCalledExactlyOnceWith(null, 'The check passed.')
++    act(() => h.onSpeakingChange?.(true))
++    expect(play()).toBe(false)
++    act(() => h.onUserSpeaking?.(true)) // ordinary barge-in signal
++    expect(play()).toBe(false)
++    act(() => hook.result.current.toggleMute())
++    act(() => h.onUserSpeaking?.(false))
++    act(() => h.onSpeakingChange?.(false))
++    act(() => vi.advanceTimersByTime(2_000))
++    expect(play()).toBe(false)
++    await act(async () => { await hook.result.current.end() })
++    expect(play()).toBe(false)
++    expect(session.speak).toHaveBeenCalledTimes(1)
++  })
++})
++
+ describe('Voice-live toast copy', () => {
+   beforeEach(resetToasts)
+   afterEach(cleanup)
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
+index d33e00352e21b89d1861bfcf56e433bc78e43320..e8c78e2d90112bda6c1c4dfcaaf7d82cc988ca81 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
+@@ -1666,8 +1666,31 @@ export function useVoiceLiveConversation({
+     [micFeed, spokenLines]
+   )
+ 
++  const delegationReplyConnection = () => enabledRef.current ? sessionRef.current?.replyConnection ?? null : null
++  const delegationReplyReady = () => Boolean(
++    !muted && delegationReplyConnection() && sessionRef.current?.replyFloorReady &&
++    !busyRef.current && delegationRef.current === null && !startingRef.current &&
++    floorRef.current.free(Date.now())
++  )
++  const playDelegationReply = ({ text }: { text: string }) => {
++    const session = sessionRef.current
++    if (!session || !delegationReplyReady()) {
++      return false
++    }
++    try {
++      // Same handoff as a normal result, but not tracked by the ordinary retry ledger.
++      session.speak(null, text)
++    } catch {
++      // A closing transport may have accepted part of the handoff. Do not try again.
++    }
++    return true
++  }
++
+   return {
+     cancelPending,
++    delegationReplyConnection,
++    delegationReplyReady,
++    playDelegationReply,
+     end,
+     levelStore,
+     micLevelStore: micFeed.level,
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa1b4d931a
@@ -1419,3 +1623,311 @@ index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b72
 +) {
 +  listeners.get(routeKey(scope))?.forEach(receive => receive(event, turnId, messages))
 +}
+diff --git a/apps/desktop/src/lib/gemini-live.test.ts b/apps/desktop/src/lib/gemini-live.test.ts
+index 9fb077b036b39033e4b2d4f186234571cc46eb2f..c6c5381d6c161804505c371ecc36affce79b3fdd 100644
+--- a/apps/desktop/src/lib/gemini-live.test.ts
++++ b/apps/desktop/src/lib/gemini-live.test.ts
+@@ -306,6 +306,30 @@ describe('GeminiLiveSession', () => {
+     session.close()
+   })
+ 
++  it.each(['ordinary-1', null])('holds a later ordinary result for %s during a stall and sends it on recovery', async firstId => {
++    vi.useFakeTimers()
++    const { session, ws } = await startLiveSession()
++    const said = () => ws.parsedSent().flatMap(frame => {
++      const input = frame.realtimeInput as { text?: string } | undefined
++      return input?.text ? [input.text] : []
++    })
++    try {
++      session.speak(firstId, 'First answer.')
++      await vi.advanceTimersByTimeAsync(1_000)
++      expect(said()).toEqual(['[Task result] First answer.'])
++      ws.receive({ serverContent: { modelTurn: { parts: [] } } })
++      expect(session.replyFloorReady).toBe(false)
++      session.speak('ordinary-2', 'Later answer.')
++      await vi.advanceTimersByTimeAsync(10_000)
++      expect(said()).toHaveLength(1)
++      ws.receive({ serverContent: { turnComplete: true } })
++      await vi.advanceTimersByTimeAsync(1_000)
++      expect(said()).toEqual(['[Task result] First answer.', '[Task result] Later answer.'])
++    } finally {
++      session.close()
++    }
++  })
++
+   // sign2-05: Hermes' Paris answer finished as the user said "swap Paris for Rome"; it waited behind
+   // Gemini's steer turn, the steer replaced the request, and the stale answer was still read (with
+   // an invented "I've updated it to Rome").
+@@ -971,4 +995,4 @@ describe('Gemini Live audio helpers', () => {
+ 
+     expect(Array.from(pcm)).toEqual([-32768, -32768, 0, 32767, 32767])
+   })
+-})
++})
+\ No newline at end of file
+diff --git a/apps/desktop/src/lib/gemini-live.ts b/apps/desktop/src/lib/gemini-live.ts
+index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..5b2ab27587558124a6f8d3236e8dbbdd83493754 100644
+--- a/apps/desktop/src/lib/gemini-live.ts
++++ b/apps/desktop/src/lib/gemini-live.ts
+@@ -273,6 +273,20 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     return this.phase === 'live' && this.ws?.readyState === WebSocket.OPEN
+   }
+ 
++  get replyConnection(): WebSocket | null {
++    return this.connected && !this.closing && !this.muted ? this.ws : null
++  }
++
++  get replyFloorReady(): boolean {
++    const now = Date.now()
++    return (
++      !this.userSpeaking && now - this.lastUserVoiceAt >= 900 &&
++      !(this.noticeReplyPending && now - this.relayedAt < NOTICE_REPLY_START_MAX_MS) &&
++      !this.turnOpen && this.playing.size === 0 && now - this.lastModelAudioAt >= 600 &&
++      !this.pendingNotices.some(entry => !entry.silent)
++    )
++  }
++
+   /** Recent conversation, oldest first (see `transcriptWindow`). */
+   contextWindow(): LiveTranscriptFragment[] {
+     return transcriptWindow(this.transcript)
+diff --git a/apps/desktop/src/lib/realtime-socket-turns.test.ts b/apps/desktop/src/lib/realtime-socket-turns.test.ts
+index a96869b2232c70b8b0fc9c9453284e490d9abd68..31716d6c33d856be7e2875b121db8e1f1089a393 100644
+--- a/apps/desktop/src/lib/realtime-socket-turns.test.ts
++++ b/apps/desktop/src/lib/realtime-socket-turns.test.ts
+@@ -32,6 +32,18 @@ describe('ResponseTurns', () => {
+     expect(io.create).toHaveBeenCalledTimes(1)
+   })
+ 
++  it('holds a later ordinary result until the acknowledged prior response is done', () => {
++    const io = { create: vi.fn(), say: vi.fn() }
++    const turns = new ResponseTurns(io)
++    turns.speak('First answer.', true)
++    turns.responseCreated('first')
++    turns.speak('Later answer.', true)
++    vi.advanceTimersByTime(10_000)
++    expect(io.say.mock.calls).toEqual([['First answer.']])
++    turns.responseDone('first')
++    expect(io.say.mock.calls).toEqual([['First answer.'], ['Later answer.']])
++  })
++
+   it('sentences of a replaced request still waiting for the slot are never said', () => {
+     const io = { create: vi.fn(), say: vi.fn() }
+     const turns = new ResponseTurns(io)
+@@ -125,4 +137,4 @@ describe('ResponseTurns', () => {
+ 
+     expect(log).toEqual(['note:nudge', 'create', 'note:close', 'create'])
+   })
+-})
++})
+\ No newline at end of file
+diff --git a/apps/desktop/src/lib/voice-live-commentary.ts b/apps/desktop/src/lib/voice-live-commentary.ts
+index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f440289a90386 100644
+--- a/apps/desktop/src/lib/voice-live-commentary.ts
++++ b/apps/desktop/src/lib/voice-live-commentary.ts
+@@ -48,6 +48,10 @@ export class LiveCommentaryQueue {
+     private readonly onStarted?: (ids: number[]) => void
+   ) {}
+ 
++  get idle(): boolean {
++    return this.reading === null && this.queue.length === 0
++  }
++
+   /** Hand `content` to the voice now, or once it has finished the reading it is voicing. Returns
+    *  the hand-off's id, which `onStarted` / `onAbandoned` report it by. */
+   say(delegationId: null | string, content: string): number {
+diff --git a/apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts b/apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..27781a22b076d33f0e6d626b53639bd146df37f1
+--- /dev/null
++++ b/apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts
+@@ -0,0 +1,160 @@
++// @vitest-environment jsdom
++import { afterEach, expect, it, vi } from 'vitest'
++
++import { type VoiceLiveHandlers, VoiceLiveSession } from './voice-live'
++
++// GPT-Live's reply plays from a WebRTC track: the vendor's VAD stops it ~0.8 s into a barge-in.
++// The mic's own reading (an uncancelled twin, only when it hears no echo) mutes it locally first.
++
++const handlers: VoiceLiveHandlers = {
++  onClosed: () => undefined,
++  onDelegation: () => undefined,
++  onError: () => undefined
++}
++
++function rig(noProbe = false) {
++  const listeners = {
++    message: [] as Array<(event: { data: string }) => void>,
++    track: [] as Array<(event: unknown) => void>
++  }
++  const processors: Array<{ onaudioprocess: ((event: unknown) => void) | null }> = []
++  /** Peak of the remote track's waveform, 0..127, as the speaking probe's analyser reads it. */
++  const remote = { peak: 0 }
++
++  const sent: Array<{ type: string; content?: string }> = []
++  const channel = {
++    addEventListener: (type: string, listener: (event: { data: string }) => void) => {
++      if (type === 'message') {
++        listeners.message.push(listener)
++      }
++    },
++    close: () => undefined,
++    readyState: 'open' as const,
++    send: (raw: string) => sent.push(JSON.parse(raw))
++  }
++
++  const PeerConnection = class {
++    connectionState = 'new'
++    iceGatheringState = 'complete'
++    localDescription = { sdp: 'v=0\r\n' }
++    addEventListener = (type: string, listener: (event: unknown) => void) => {
++      if (type === 'track') {
++        listeners.track.push(listener)
++      }
++    }
++    addTrack = () => undefined
++    close = () => undefined
++    createDataChannel = () => channel
++    createOffer = async () => ({})
++    setLocalDescription = async () => undefined
++    setRemoteDescription = async () => undefined
++  }
++
++  class FakeAudioContext {
++    readonly sampleRate: number
++    readonly destination = {}
++    readonly currentTime = 0
++    constructor(options?: { sampleRate?: number }) {
++      this.sampleRate = options?.sampleRate ?? 48_000
++    }
++    createMediaStreamSource() {
++      return { connect: () => undefined }
++    }
++    createAnalyser() {
++      if (noProbe) throw new Error('Synthetic output analyser failure')
++      return {
++        connect: () => undefined,
++        disconnect: () => undefined,
++        fftSize: 512,
++        frequencyBinCount: 256,
++        getByteTimeDomainData: (buffer: Uint8Array) => buffer.fill(128 + remote.peak)
++      }
++    }
++    createChannelMerger() {
++      return { connect: () => undefined }
++    }
++    createScriptProcessor() {
++      const processor = { connect: () => undefined, disconnect: () => undefined, onaudioprocess: null }
++      processors.push(processor)
++
++      return processor
++    }
++    createGain() {
++      return { connect: () => undefined, gain: { value: 1 } }
++    }
++    close() {
++      return Promise.resolve()
++    }
++  }
++
++  const getUserMedia = async ({ audio }: { audio: MediaTrackConstraints }) => {
++    const track = {
++      enabled: true,
++      getSettings: () => ({ echoCancellation: audio.echoCancellation }),
++      stop: () => undefined
++    }
++
++    return { getAudioTracks: () => [track], getTracks: () => [track] }
++  }
++
++  vi.stubGlobal('RTCPeerConnection', PeerConnection)
++  vi.stubGlobal('AudioContext', FakeAudioContext)
++  vi.stubGlobal('MediaStream', class {})
++  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
++  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
++  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
++  Object.defineProperty(window, 'hermesDesktop', {
++    configurable: true,
++    value: { api: async () => ({ ok: true, session: { id: 's1' }, transport: { sdp: 'answer', type: 'answer' } }) }
++  })
++
++  /** ~100 ms: one mic frame on each capture (cancelled, uncancelled twin) and one probe read. */
++  const step = (cancelled: number, uncancelled: number) => {
++    processors.at(-1)?.onaudioprocess?.({
++      inputBuffer: {
++        getChannelData: (index: number) => new Float32Array(1_600).fill(index === 0 ? cancelled : uncancelled)
++      }
++    })
++    vi.advanceTimersByTime(100)
++  }
++
++  const userSaid = (delta: string) =>
++    listeners.message.forEach(listener =>
++      listener({ data: JSON.stringify({ delta, type: 'session.input_transcript.delta' }) })
++    )
++
++  return { listeners, processors, remote, sent, step, userSaid }
++}
++
++afterEach(() => {
++  vi.useRealTimers()
++  vi.unstubAllGlobals()
++  vi.restoreAllMocks()
++  Reflect.deleteProperty(window, 'hermesDesktop')
++  Reflect.deleteProperty(window.navigator, 'mediaDevices')
++})
++
++it.each(['ordinary-turn', null])('sends %s after speech starts before the first transcript, then sends a later ordinary reply', async firstId => {
++  const call = rig()
++  const session = new VoiceLiveSession(handlers)
++  await session.start([])
++  await vi.waitFor(() => expect(call.processors).toHaveLength(1))
++  vi.useFakeTimers()
++  try {
++    call.listeners.track.forEach(listener => listener({ track: {} }))
++    call.step(0.2, 0.2)
++    expect(session.replyFloorReady).toBe(true)
++    session.speak(firstId, 'First answer.')
++    expect(call.sent).toContainEqual(expect.objectContaining({ type: 'session.commentary.append', content: 'First answer.' }))
++    expect(session.audio.muted).toBe(false)
++    expect(session.replyFloorReady).toBe(false)
++    call.userSaid('Synthetic user speech.')
++    for (let frame = 0; frame < 35; frame += 1) call.step(0, 0)
++    session.speak('later-ordinary', 'Later answer.')
++    expect(call.sent.filter(event => event.type === 'session.commentary.append').map(event => event.content)).toEqual([
++      'First answer.', 'Later answer.'
++    ])
++  } finally {
++    session.close()
++  }
++})
+\ No newline at end of file
+diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
+index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..b4b14528b4c8eb9044e12db2a3c710935fd1df9e 100644
+--- a/apps/desktop/src/lib/voice-live.ts
++++ b/apps/desktop/src/lib/voice-live.ts
+@@ -207,6 +207,9 @@ export interface VoiceLiveDelegationOptions {
+ 
+ export interface VoiceLiveTransport {
+   readonly connected: boolean
++  /** Read-only admission signals for unsolicited replies; a reconnect replaces the token. */
++  readonly replyConnection?: object | null
++  readonly replyFloorReady?: boolean
+   sessionId: null | string
+   activeDelegationId: null | string
+   start(history: LiveHistoryMessage[]): Promise<void>
+@@ -643,6 +646,14 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+     return this.started && this.events?.readyState === 'open'
+   }
+ 
++  get replyConnection(): RTCDataChannel | null {
++    return this.connected && !this.hangingUp && !this.micMuted ? this.events : null
++  }
++
++  get replyFloorReady(): boolean {
++    return this.commentary.idle && !this.utterances.pending
++  }
++
+   private nextEventId(prefix: string): string {
+     this.eventCounter += 1
+ 

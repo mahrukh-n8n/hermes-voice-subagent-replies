@@ -2,7 +2,7 @@
   "version": "1.1.2",
   "commit": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
   "license": "MIT",
-  "patch_sha256": "ece2a665005a40b4c702ea0f53c6cdaaa4796e01a322df54e9c3256d7b209a18",
+  "patch_sha256": "d8421fa9f6cbc84e7eca166202b59d775ddd4b976b2f9a4811fd8c761e2eeebc",
   "files": {
     "apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx": {
       "before": null,
@@ -22,19 +22,27 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts": {
       "before": "822a3c0081e1240517356ad5e9e12aadf272df4c293615323900a9f1cce030fa",
-      "after": "958a472bf36d80b7b7991280749ce357195dce97cec4d72fe88dabfd5c03fcd9"
+      "after": "3a95559acc915abeb7424ff986dc197906827c6a80db63735f4743b0b2d0913a"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx": {
       "before": null,
-      "after": "60f0090427e6a8009166950e2d13066f973479d95e462c3c1fc33af2a2fea14d"
+      "after": "96717c3702f14c4c58cadc0d3f9f4dc05aebdedf0857accf60b1aa422d902c71"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts": {
       "before": null,
-      "after": "92ae9bf50c6681874107a099a6658952d8c09b67344aa0165b53b0ae2b6593df"
+      "after": "5bd465fef910ba54e5348352790b2560e86813e0f14429dfe162bb50b6acae5a"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts": {
       "before": "3ab89efcb456e4110be7741766f3dd3f371ad91227aa06d203b2291f886c6565",
       "after": "8642bf12a0b8a00db046c36cf62fa4e817c5e85cc0dd7639ea3fea98c1b95b64"
+    },
+    "apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts": {
+      "before": "5fcc6744418249a711ec365d7c00f9691da18d4dd6ec77e5551ce97457775eb6",
+      "after": "ce90a5494664c46dc4418c486f4d31935640fd01b7f29c8be952bff0f1667117"
+    },
+    "apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts": {
+      "before": "d64fcf7c99f9da64b2cfae009bc2db3cb248c565f78f33074e2e9feb41aa61ea",
+      "after": "0a102bcb3a3608778f7c16fd90e8a273b29895548abce0de7fd0e327402127aa"
     },
     "apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx": {
       "before": null,
@@ -71,6 +79,30 @@
     "apps/desktop/src/lib/delegation-replies.ts": {
       "before": null,
       "after": "4f5fac8e8f379c387cdec811dbc6402b2c80824273766bd329ca2250cb481584"
+    },
+    "apps/desktop/src/lib/gemini-live.test.ts": {
+      "before": "ab37a6cbc69c2cf74e123c72d865943a9eb07fa2a3fb76bfb17e810b7a699b51",
+      "after": "64568c33c51679ecac92c9b6a5dfa5cf0bb081096c4a116d51869f013d19517a"
+    },
+    "apps/desktop/src/lib/gemini-live.ts": {
+      "before": "7ad44d62269b3fac026c4351dfbfbb693c4d2625e0ad047fe45547c58bdf0784",
+      "after": "1098c8cc8d51ffa82857d2a72a55a3fd2d1fd85b4178fbfc706fc118500a3e34"
+    },
+    "apps/desktop/src/lib/realtime-socket-turns.test.ts": {
+      "before": "a6e83d4b3fec2f1458c84057edf7fabeaa0d7492cab93d606895cdc0991e2041",
+      "after": "1047bf16aae4757070dad5401ad1f3e05bef2da80278bf088936de4d95ad50a5"
+    },
+    "apps/desktop/src/lib/voice-live-commentary.ts": {
+      "before": "482e2786ac6933368c93a7c7c34aee9f177d6481bc16547b68e48a225138a22a",
+      "after": "e9aac2ba9862c594b20d64e5e12a8ddea4673cae52a8db7ffd98129e07858c9d"
+    },
+    "apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts": {
+      "before": null,
+      "after": "e43e43be6ab035de5f4d9c8f10d72b325ac2ef3156e96d52f3ba1f4d639c9115"
+    },
+    "apps/desktop/src/lib/voice-live.ts": {
+      "before": "79b2bed13cc52df2304bb5ab9a8535e92659c5f8e018263c09b8844569b05f90",
+      "after": "7036fb237af7a16699b79a49951b317b4bdd3c74dd25cf27986df310b1008a4a"
     }
   }
 }
