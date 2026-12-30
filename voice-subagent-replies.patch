@@ -1,35 +1,32 @@
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592e87d1abc
+index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d2667ed4c
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
-@@ -0,0 +1,186 @@
-+import { act, cleanup, renderHook } from '@testing-library/react'
+@@ -0,0 +1,154 @@
++import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
 +import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
-+import type { VoiceLiveHandlers } from '@/lib/voice-live'
 +import { $voicePlayback } from '@/store/voice-playback'
 +import { $bargeInEnabled } from '@/store/voice-prefs'
 +
++import type { MicRecording } from './use-mic-recorder'
 +import { useVoiceConversation } from './use-voice-conversation'
-+import { useVoiceLiveConversation } from './use-voice-live-conversation'
 +
 +type MicCallbacks = { onSpeechStart: () => void; onSilence: () => void }
 +const audio = vi.hoisted(() => ({
 +  chain: vi.fn<(text: string) => Promise<boolean>>(async () => true),
-+  live: vi.fn<(delegation: string | null, text: string) => void>(),
 +  cut: vi.fn(),
 +  interrupt: vi.fn(),
 +  barge: null as BargeMonitorCallbacks | null,
 +  mic: null as MicCallbacks | null,
-+  handlers: null as VoiceLiveHandlers | null,
 +  handle: {
 +    cancel: vi.fn(),
 +    start: vi.fn(async (callbacks: MicCallbacks) => {
 +      audio.mic = callbacks
 +    }),
-+    stop: vi.fn(async () => null)
++    stop: vi.fn<() => Promise<MicRecording | null>>(async () => null)
 +  }
 +}))
 +
@@ -40,6 +37,7 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +vi.mock('@/lib/voice-playback', async importOriginal => ({
 +  ...(await importOriginal<Record<string, unknown>>()),
 +  playSpeechText: audio.chain,
++  startSpeechStream: async () => null,
 +  stopVoicePlayback: audio.cut,
 +  markVoicePlaybackInterrupted: audio.interrupt
 +}))
@@ -48,21 +46,6 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +    audio.barge = callbacks
 +    return () => {
 +      audio.barge = null
-+    }
-+  }
-+}))
-+vi.mock('@/lib/voice-live', async importOriginal => ({
-+  ...(await importOriginal<Record<string, unknown>>()),
-+  VoiceLiveSession: class {
-+    connected = true
-+    activeDelegationId = null
-+    speak = audio.live
-+    close = vi.fn()
-+    setMuted = vi.fn()
-+    contextWindow = () => []
-+    start = async () => {}
-+    constructor(handlers: VoiceLiveHandlers) {
-+      audio.handlers = handlers
 +    }
 +  }
 +}))
@@ -85,17 +68,6 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +  $voicePlayback.set({ audioElement: null, status: 'idle', messageId: null, sequence: 0, source: null })
 +})
 +afterEach(cleanup)
-+
-+it('hands a completed reply to the realtime call without a new turn', async () => {
-+  const callbacks = options()
-+  const h = renderHook(() => useVoiceLiveConversation(callbacks))
-+  await act(async () => {
-+    await h.result.current.start()
-+  })
-+  act(() => h.result.current.playDelegationReply(offer))
-+  expect(audio.live).toHaveBeenCalledExactlyOnceWith(null, offer.text)
-+  expect(callbacks.onSubmit).not.toHaveBeenCalled()
-+})
 +
 +it('hands a completed reply to chained playback and reads no new user turn', async () => {
 +  const callbacks = options()
@@ -141,34 +113,6 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +  })
 +})
 +
-+it('realtime keeps the update silent until the user and transport give up the floor', async () => {
-+  vi.useFakeTimers()
-+  try {
-+    const h = renderHook(() => useVoiceLiveConversation(options()))
-+    await act(async () => {
-+      await h.result.current.start()
-+    })
-+    act(() => audio.handlers?.onUserSpeaking?.(true))
-+    expect(h.result.current.playDelegationReply(offer)).toBe(false)
-+    act(() => audio.handlers?.onUserSpeaking?.(false))
-+    await act(async () => {
-+      await vi.advanceTimersByTimeAsync(1_600)
-+    })
-+    act(() => audio.handlers?.onSpeakingChange?.(true))
-+    expect(h.result.current.playDelegationReply(offer)).toBe(false)
-+    act(() => audio.handlers?.onSpeakingChange?.(false))
-+    await act(async () => {
-+      await vi.advanceTimersByTimeAsync(700)
-+    })
-+    act(() => {
-+      expect(h.result.current.playDelegationReply(offer)).toBe(true)
-+    })
-+    expect(audio.live).toHaveBeenCalledOnce()
-+  } finally {
-+    vi.useRealTimers()
-+  }
-+})
-+
 +it('mute cuts the chained update and unmuting does not replay it', async () => {
 +  const h = renderHook(() => useVoiceConversation(options()))
 +  await act(async () => {
@@ -189,6 +133,30 @@ index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592
 +    h.result.current.toggleMute()
 +  })
 +  expect(audio.chain).toHaveBeenCalledOnce()
++})
++
++
++it('keeps the next ordinary chained reply audible after a TTS failure', async () => {
++  const callbacks = options()
++  const h = renderHook(({ busy, final }) => useVoiceConversation({
++    ...callbacks,
++    busy,
++    pendingResponse: () => final ? { id: 'ordinary', pending: false, text: 'Ordinary reply.' } : null,
++    onTranscribeAudio: async () => 'A new question.'
++  }), { initialProps: { busy: false, final: false } })
++  await act(async () => { await h.result.current.start() })
++  const consumed = callbacks.consumePendingResponse.mock.calls.length
++  audio.chain.mockRejectedValueOnce(new Error('Synthetic TTS failure'))
++  await act(async () => { expect(h.result.current.playDelegationReply(offer)).toBe(true) })
++  await waitFor(() => expect(h.result.current.status).toBe('listening'))
++  expect(callbacks.consumePendingResponse).toHaveBeenCalledTimes(consumed)
++
++  callbacks.onSubmit.mockImplementationOnce(async () => { h.rerender({ busy: true, final: false }) })
++  audio.handle.stop.mockResolvedValueOnce({ audio: new Blob(['speech']), durationMs: 900, heardSpeech: true })
++  await act(async () => h.result.current.stopTurn())
++  await waitFor(() => expect(callbacks.onSubmit).toHaveBeenCalled())
++  h.rerender({ busy: false, final: true })
++  await waitFor(() => expect(audio.chain.mock.calls.map(([text]) => text)).toEqual([offer.text, 'Ordinary reply.']))
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx
 new file mode 100644
@@ -373,7 +341,7 @@ index 4519407080baa9ae106ed8ae130ed8cc105f3970..0f8b307a5088810029dcaa2479e34c27
  
  vi.mock('@/store/notifications', () => ({
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
-index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..3817ce3cb37c4597c23899ba16f1b7e369e04b0f 100644
+index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..9ef754a150222ad7c28e0cb34b03652955d0b687 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 @@ -28,6 +28,7 @@ import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversatio
@@ -399,8 +367,8 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..3817ce3cb37c4597c23899ba16f1b7e3
 +  const callPin = callOwnerRef.current
 +  useDelegationReplyQueue({
 +    active: voiceConversationActive,
-+    cancel: conversation.cancelDelegationReply,
-+    muted: conversation.muted,
++    cancel: chainedConversation.cancelDelegationReply,
++    muted: chainedConversation.muted,
 +    engine: activeLiveMode,
 +    scope: callPin && sessionId ? {
 +      connectionId: callPin.resolved.connectionId ?? 'local',
@@ -408,18 +376,18 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..3817ce3cb37c4597c23899ba16f1b7e3
 +      sessionId
 +    } : null,
 +    ownerHeld: () => Boolean(callPin && callOwnerRef.current === callPin && voiceOwnerPinHeld(voiceActionHost, callPin)),
-+    ready: conversation.delegationReplyReady,
-+    play: conversation.playDelegationReply
++    ready: chainedConversation.delegationReplyReady,
++    play: chainedConversation.playDelegationReply
 +  })
  
    useEffect(() => {
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182cafb4b9cb6
+index 0000000000000000000000000000000000000000..ef04c0ec2e046fed21867a3250346391ffeea14f
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,186 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
@@ -465,7 +433,7 @@ index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182ca
 +  act(async () => {
 +    await vi.advanceTimersByTimeAsync(300)
 +  })
-+function mount() {
++function mount(mode: string | null = null) {
 +  let quiet = true
 +  const ready = () => quiet
 +  const play = vi.fn(() => {
@@ -474,16 +442,17 @@ index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182ca
 +  })
 +  const ownerHeld = () => true
 +  const hook = renderHook(
-+    ({ active, muted, route }) =>
++    ({ active, engine, muted, route }) =>
 +      useDelegationReplyQueue({
 +        active,
++        engine,
 +        muted,
 +        scope: route,
 +        ownerHeld,
 +        ready,
 +        play
 +      }),
-+    { initialProps: { active: true, muted: false, route: scope } }
++    { initialProps: { active: true, engine: mode, muted: false, route: scope } }
 +  )
 +  return {
 +    ...hook,
@@ -528,6 +497,24 @@ index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182ca
 +  expect(h.play).toHaveBeenCalledTimes(2)
 +})
 +
++it.each(['gpt-live', 'gemini-live', 'grok-live', 'elevenlabs-live'])('%s leaves no queue or claims for the next chained call', async engine => {
++  const h = mount(engine)
++  emit('live-completion')
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  expect(claims.size).toBe(0)
++  expect(socket.onState).not.toHaveBeenCalled()
++
++  h.rerender({ active: false, engine, muted: false, route: scope })
++  h.rerender({ active: true, engine: null, muted: false, route: scope })
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  // A later delivery of that ID is not blocked by anything the live call did.
++  emit('live-completion')
++  await tick()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'live-completion' }))
++})
++
 +it.each(['mute', 'hang-up', 'chat switch', 'reconnect'])('drops a waiting reply on %s', async why => {
 +  const h = mount()
 +  h.setQuiet(false)
@@ -542,6 +529,7 @@ index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182ca
 +  } else {
 +    h.rerender({
 +      active: why !== 'hang-up',
++      engine: null,
 +      muted: why === 'mute',
 +      route: why === 'chat switch' ? { ...scope, sessionId: 'chat-b' } : scope
 +    })
@@ -588,10 +576,10 @@ index 0000000000000000000000000000000000000000..96f821b489e807ab0d8eecd5a7f182ca
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a799c3758694f1f755d69b127d93f3152c268a16
+index 0000000000000000000000000000000000000000..ac563f2d5a4839a74e841974e9d5e1bc3bf634aa
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,158 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
 +import { type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
@@ -649,7 +637,8 @@ index 0000000000000000000000000000000000000000..a799c3758694f1f755d69b127d93f315
 +  const sessionId = scope?.sessionId
 +
 +  useLayoutEffect(() => {
-+    if (!active || muted || !connectionId || !profile || !sessionId) {
++    // Live transports share their audio with normal replies. Do not even watch or claim there.
++    if (!active || engine != null || muted || !connectionId || !profile || !sessionId) {
 +      return
 +    }
 +
@@ -903,127 +892,6 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +
 +  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
  }
-diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-index d33e00352e21b89d1861bfcf56e433bc78e43320..8c3d7ce13aaf1c7266d14fe31a1b8f7d9112c098 100644
---- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-+++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-@@ -2,6 +2,7 @@ import { atom, type WritableAtom } from 'nanostores'
- import { useCallback, useEffect, useRef, useState } from 'react'
- 
- import type { OwnerScope } from '@/api/client'
-+import type { DelegationSpeech } from '@/lib/delegation-replies'
- import { useI18n } from '@/i18n'
- import { sanitizeTextForSpeech } from '@/lib/speech-text'
- import {
-@@ -23,6 +24,7 @@ import { isVoiceStatusQuestion, isVoiceStopCommand, withoutStatusQuestions } fro
- import type { BusyInputMode } from '@/store/busy-input-mode'
- import { notify, notifyError } from '@/store/notifications'
- import type { VoicePrompts } from '@/store/voice-prompts'
-+import { $voicePlayback } from '@/store/voice-playback'
- import type { VoiceSpokenLineSink } from '@/store/voice-spoken-lines'
- 
- import { useComposerScope } from '../scope'
-@@ -217,6 +219,8 @@ export function useVoiceLiveConversation({
-   const voiceCopy = t.notifications.voice
-   const [status, setStatus] = useState<ConversationStatus>('idle')
-   const [muted, setMuted] = useState(false)
-+  const mutedRef = useRef(false)
-+  const delegationSpeechSession = useRef<null | { session: VoiceLiveTransport; heard: boolean }>(null)
-   // Level is a coarse speaking/quiet signal here, but it shares the composer's
-   // level-store contract so the meter never lands in ChatBar's render path.
-   // Lazily initialized inside the ref: useRef(atom(0)) would allocate and
-@@ -1217,6 +1221,14 @@ export function useVoiceLiveConversation({
-       }),
-       onSpeakingChange: whileCurrent(speaking => {
-         floor.mouthSpeakingChange(speaking, Date.now())
-+        const reading = delegationSpeechSession.current
-+        if (reading?.session === session) {
-+          if (speaking) {
-+            reading.heard = true
-+          } else if (reading.heard && (session.delegationSpeechReady?.() ?? true)) {
-+            delegationSpeechSession.current = null
-+          }
-+        }
- 
-         if (speaking) {
-           voiceOutput()
-@@ -1272,6 +1284,7 @@ export function useVoiceLiveConversation({
- 
-     sessionRef.current = session
-     startingRef.current = false
-+    mutedRef.current = false
-     setMuted(false)
-     setStatus('thinking')
- 
-@@ -1613,15 +1626,52 @@ export function useVoiceLiveConversation({
-     status
-   ])
- 
--  const toggleMute = useCallback(() => {
--    setMuted(value => {
--      const next = !value
--      sessionRef.current?.setMuted(next)
-+  const delegationReplyReady = () => {
-+    const session = sessionRef.current
-+    return Boolean(
-+      enabledRef.current && session?.connected && !mutedRef.current && !busyRef.current &&
-+      delegationRef.current === null && !handOffs.inFlight && !handOffs.retrying &&
-+      floorRef.current.free(Date.now()) && $voicePlayback.get().status === 'idle' &&
-+      (session.delegationSpeechReady?.() ?? true)
-+    )
-+  }
- 
--      return next
--    })
-+  const playDelegationReply = ({ text }: DelegationSpeech) => {
-+    const session = sessionRef.current
-+    if (!session || !delegationReplyReady()) {
-+      return false
-+    }
-+
-+    const speech = sanitizeTextForSpeech(text).trim()
-+    if (speech) {
-+      delegationSpeechSession.current = { session, heard: false }
-+      session.speak(null, speech)
-+    }
-+    return true
-+  }
-+
-+  const cancelDelegationReply = useCallback(() => {
-+    const session = sessionRef.current
-+    if (session && delegationSpeechSession.current?.session === session) {
-+      if (session.cancelDelegationSpeech) {
-+        session.cancelDelegationSpeech()
-+      } else if (delegationRef.current === null && !(session.delegationSpeechReady?.() ?? !speakingRef.current)) {
-+        session.dropQueuedSpeech?.()
-+      }
-+    }
-+    delegationSpeechSession.current = null
-   }, [])
- 
-+  const toggleMute = useCallback(() => {
-+    const next = !mutedRef.current
-+    mutedRef.current = next
-+    if (next) {
-+      cancelDelegationReply()
-+    }
-+    sessionRef.current?.setMuted(next)
-+    setMuted(next)
-+  }, [cancelDelegationReply])
-+
-   /** No explicit turn boundary in full duplex; a nudge tells the voice to answer now. */
-   const stopTurn = useCallback(() => {
-     sessionRef.current?.instruct('The user has finished speaking. Respond now to what they said.')
-@@ -1668,6 +1718,9 @@ export function useVoiceLiveConversation({
- 
-   return {
-     cancelPending,
-+    cancelDelegationReply,
-+    delegationReplyReady,
-+    playDelegationReply,
-     end,
-     levelStore,
-     micLevelStore: micFeed.level,
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa1b4d931a
@@ -1451,172 +1319,6 @@ index 1264a49061955047a1345895dfbe35f12f1a9bbb..e657619276c2d13989a473e20fbbabe9
    /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */
    submissionId?: string
    /** Every send a batched prompt row holds (`display_metadata.submission_ids`, `submissionId` among
-diff --git a/apps/desktop/src/lib/delegation-late-audio.test.ts b/apps/desktop/src/lib/delegation-late-audio.test.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..e8949a970ca29e19440c64a623923ff8f0e134df
---- /dev/null
-+++ b/apps/desktop/src/lib/delegation-late-audio.test.ts
-@@ -0,0 +1,160 @@
-+// @vitest-environment jsdom
-+import { afterEach, expect, it, vi } from 'vitest'
-+
-+import { type VoiceLiveHandlers, VoiceLiveSession } from './voice-live'
-+
-+// GPT-Live's reply plays from a WebRTC track: the vendor's VAD stops it ~0.8 s into a barge-in.
-+// The mic's own reading (an uncancelled twin, only when it hears no echo) mutes it locally first.
-+
-+const handlers: VoiceLiveHandlers = {
-+  onClosed: () => undefined,
-+  onDelegation: () => undefined,
-+  onError: () => undefined
-+}
-+
-+function rig() {
-+  const listeners = {
-+    message: [] as Array<(event: { data: string }) => void>,
-+    track: [] as Array<(event: unknown) => void>
-+  }
-+  const processors: Array<{ onaudioprocess: ((event: unknown) => void) | null }> = []
-+  /** Peak of the remote track's waveform, 0..127, as the speaking probe's analyser reads it. */
-+  const remote = { peak: 0 }
-+
-+  const channel = {
-+    addEventListener: (type: string, listener: (event: { data: string }) => void) => {
-+      if (type === 'message') {
-+        listeners.message.push(listener)
-+      }
-+    },
-+    close: () => undefined,
-+    readyState: 'open' as const,
-+    send: () => undefined
-+  }
-+
-+  const PeerConnection = class {
-+    connectionState = 'new'
-+    iceGatheringState = 'complete'
-+    localDescription = { sdp: 'v=0\r\n' }
-+    addEventListener = (type: string, listener: (event: unknown) => void) => {
-+      if (type === 'track') {
-+        listeners.track.push(listener)
-+      }
-+    }
-+    addTrack = () => undefined
-+    close = () => undefined
-+    createDataChannel = () => channel
-+    createOffer = async () => ({})
-+    setLocalDescription = async () => undefined
-+    setRemoteDescription = async () => undefined
-+  }
-+
-+  class FakeAudioContext {
-+    readonly sampleRate: number
-+    readonly destination = {}
-+    readonly currentTime = 0
-+    constructor(options?: { sampleRate?: number }) {
-+      this.sampleRate = options?.sampleRate ?? 48_000
-+    }
-+    createMediaStreamSource() {
-+      return { connect: () => undefined }
-+    }
-+    createAnalyser() {
-+      return {
-+        connect: () => undefined,
-+        disconnect: () => undefined,
-+        fftSize: 512,
-+        frequencyBinCount: 256,
-+        getByteTimeDomainData: (buffer: Uint8Array) => buffer.fill(128 + remote.peak)
-+      }
-+    }
-+    createChannelMerger() {
-+      return { connect: () => undefined }
-+    }
-+    createScriptProcessor() {
-+      const processor = { connect: () => undefined, disconnect: () => undefined, onaudioprocess: null }
-+      processors.push(processor)
-+
-+      return processor
-+    }
-+    createGain() {
-+      return { connect: () => undefined, gain: { value: 1 } }
-+    }
-+    close() {
-+      return Promise.resolve()
-+    }
-+  }
-+
-+  const getUserMedia = async ({ audio }: { audio: MediaTrackConstraints }) => {
-+    const track = {
-+      enabled: true,
-+      getSettings: () => ({ echoCancellation: audio.echoCancellation }),
-+      stop: () => undefined
-+    }
-+
-+    return { getAudioTracks: () => [track], getTracks: () => [track] }
-+  }
-+
-+  vi.stubGlobal('RTCPeerConnection', PeerConnection)
-+  vi.stubGlobal('AudioContext', FakeAudioContext)
-+  vi.stubGlobal('MediaStream', class {})
-+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
-+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
-+  Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
-+  Object.defineProperty(window, 'hermesDesktop', {
-+    configurable: true,
-+    value: { api: async () => ({ ok: true, session: { id: 'test-call' }, transport: { sdp: 'answer', type: 'answer' } }) }
-+  })
-+
-+  /** ~100 ms: one mic frame on each capture (cancelled, uncancelled twin) and one probe read. */
-+  const step = (cancelled: number, uncancelled: number) => {
-+    processors.at(-1)?.onaudioprocess?.({
-+      inputBuffer: {
-+        getChannelData: (index: number) => new Float32Array(1_600).fill(index === 0 ? cancelled : uncancelled)
-+      }
-+    })
-+    vi.advanceTimersByTime(100)
-+  }
-+
-+  return { listeners, processors, remote, step }
-+}
-+
-+afterEach(() => {
-+  vi.useRealTimers()
-+  vi.unstubAllGlobals()
-+  vi.restoreAllMocks()
-+  Reflect.deleteProperty(window, 'hermesDesktop')
-+  Reflect.deleteProperty(window.navigator, 'mediaDevices')
-+})
-+
-+it('keeps late completion audio muted after a pre-audio cancellation', async () => {
-+  const call = rig()
-+  const session = new VoiceLiveSession(handlers)
-+  await session.start([])
-+  await vi.waitFor(() => expect(call.processors).toHaveLength(1))
-+  vi.useFakeTimers()
-+  try {
-+    call.listeners.track.forEach(listener => listener({ track: {} }))
-+    for (let frame = 0; frame < 7; frame += 1) call.step(0, 0)
-+    session.speak(null, 'Synthetic completion')
-+    session.cancelDelegationSpeech()
-+    expect(session.audio.muted).toBe(true)
-+    for (let frame = 0; frame < 60; frame += 1) call.step(0, 0)
-+    call.remote.peak = 40
-+    call.step(0, 0)
-+    expect(session.audio.muted).toBe(true)
-+    // Remain muted for that burst, then allow the next reading in the same call.
-+    for (let frame = 0; frame < 8; frame += 1) call.step(0, 0)
-+    expect(session.audio.muted).toBe(true)
-+    call.remote.peak = 0
-+    for (let frame = 0; frame < 8; frame += 1) call.step(0, 0)
-+    expect(session.audio.muted).toBe(false)
-+    expect(session.delegationSpeechReady()).toBe(true)
-+    session.speak('test-request', 'A later legitimate reading')
-+    call.remote.peak = 40
-+    call.step(0, 0)
-+    expect(session.audio.muted).toBe(false)
-+  } finally {
-+    session.close()
-+  }
-+})
 diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b724d7b93d5
@@ -1717,405 +1419,3 @@ index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b72
 +) {
 +  listeners.get(routeKey(scope))?.forEach(receive => receive(event, turnId, messages))
 +}
-diff --git a/apps/desktop/src/lib/gemini-live.ts b/apps/desktop/src/lib/gemini-live.ts
-index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..ca26723af953db2b7cca72e1a32d594c581409af 100644
---- a/apps/desktop/src/lib/gemini-live.ts
-+++ b/apps/desktop/src/lib/gemini-live.ts
-@@ -1384,6 +1384,12 @@ export class GeminiLiveSession implements VoiceLiveTransport {
-     }
-   }
- 
-+  delegationSpeechReady(): boolean {
-+    return !this.turnOpen && !this.userSpeaking && this.playing.size === 0 &&
-+      this.pendingNotices.length === 0 &&
-+      (!this.noticeReplyPending || Date.now() - this.relayedAt >= NOTICE_REPLY_START_MAX_MS)
-+  }
-+
-   /** A result Gemini says aloud, word for word, once there is a quiet moment. */
-   speak(_delegationId: null | string, content: string): void {
-     const chunks = chunkForCommentary(content)
-diff --git a/apps/desktop/src/lib/realtime-socket-live.test.ts b/apps/desktop/src/lib/realtime-socket-live.test.ts
-index b42572ff27701505c11a54c432bd026ad776ee2e..b1fd17f1bffd16972952ae1d3c5b7c320d8a3561 100644
---- a/apps/desktop/src/lib/realtime-socket-live.test.ts
-+++ b/apps/desktop/src/lib/realtime-socket-live.test.ts
-@@ -556,6 +556,30 @@ describe('RealtimeSocketLiveSession (Grok Voice)', () => {
-     session.close()
-   })
- 
-+  it('keeps stale audio from a cancelled completion muted after the next reply starts', async () => {
-+    const clock = playbackClock()
-+    installApi('')
-+    const { session, socket } = await connect()
-+    clock.install()
-+    const audio = (responseId: string) => socket.receive({
-+      content_index: 0, delta: ONE_SECOND, item_id: responseId, response_id: responseId, type: 'response.output_audio.delta'
-+    })
-+    try {
-+      session.speak(null, 'Cancelled completion.')
-+      socket.receive({ response: { id: 'cancelled' }, type: 'response.created' })
-+      session.cancelDelegationSpeech()
-+      socket.receive({ response: { id: 'cancelled', status: 'completed' }, type: 'response.done' })
-+      session.speak(null, 'Fresh completion.')
-+      socket.receive({ response: { id: 'fresh' }, type: 'response.created' })
-+      audio('cancelled')
-+      expect(clock.started).toBe(0)
-+      audio('fresh')
-+      expect(clock.started).toBe(1)
-+    } finally {
-+      session.close()
-+    }
-+  })
-+
-   it('a slow acknowledged reply keeps the slot until its own response.done', async () => {
-     vi.useFakeTimers()
- 
-diff --git a/apps/desktop/src/lib/realtime-socket-live.ts b/apps/desktop/src/lib/realtime-socket-live.ts
-index e4eb248c7d691cc336fa2a3ba9f31d2e6f92628c..66605c72acfc7b62aef45af74276f9251adb6ca0 100644
---- a/apps/desktop/src/lib/realtime-socket-live.ts
-+++ b/apps/desktop/src/lib/realtime-socket-live.ts
-@@ -4,7 +4,7 @@ import { base64FromBytes, float32ToPcm16 } from './live-pcm'
- import { openRealtimeMic, type RealtimeMic } from './realtime-socket-mic'
- import { RealtimePlayback } from './realtime-socket-playback'
- import { CompletedToolCalls, type FunctionCallItem, parseArgs, TOOL_ACTIONS } from './realtime-socket-tool-calls'
--import { ResponseTurns, type TurnKind } from './realtime-socket-turns'
-+import { type DelegationReading, ResponseTurns, type TurnKind } from './realtime-socket-turns'
- import {
-   closeReason,
-   REALTIME_SOCKET_VENDORS,
-@@ -133,6 +133,8 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
-   private finalized = false
-   private configured = false
-   private muted = false
-+  private delegationReading?: DelegationReading
-+  private playingReading?: DelegationReading
-   private startedAt = 0
-   private greeting = ''
-   private transcript: LiveTranscriptFragment[] = []
-@@ -561,12 +563,19 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
-   }
- 
-   private onAudio(event: RealtimeServerEvent): void {
-+    const reading = this.turns.readingForResponse(event.response_id)
-+    if (reading?.cancelled) {
-+      return
-+    }
-     const audio = event.delta ?? event.audio ?? ''
- 
-     if (event.item_id && audio) {
-       this.spokenItem(event.item_id).audioMs += pcm16Ms(audio)
-     }
- 
-+    if (audio) {
-+      this.playingReading = reading
-+    }
-     this.playback.play(audio, String(event.item_id ?? ''), Number(event.content_index ?? 0))
-   }
- 
-@@ -582,9 +591,28 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
-   }
- 
-   /** Hermes' reply, spoken word for word as it streams. */
--  speak(_delegationId: null | string, content: string): void {
-+  delegationSpeechReady(): boolean {
-+    return this.turns.canStartTurn()
-+  }
-+
-+  speak(delegationId: null | string, content: string): void {
-+    const reading = delegationId === null ? { cancelled: false } : undefined
-+    if (reading) {
-+      this.delegationReading = reading
-+    }
-     for (const chunk of chunkForCommentary(content)) {
--      this.turns.speak(chunk, true)
-+      this.turns.speak(chunk, true, reading)
-+    }
-+  }
-+
-+  cancelDelegationSpeech(): void {
-+    const reading = this.delegationReading
-+    if (reading) {
-+      this.delegationReading = undefined
-+      this.turns.dropReading(reading)
-+      if (this.playingReading === reading) {
-+        this.playback.flush()
-+      }
-     }
-   }
- 
-diff --git a/apps/desktop/src/lib/realtime-socket-turns.ts b/apps/desktop/src/lib/realtime-socket-turns.ts
-index 021d072add171ad3b11f6c7721c1a347460ca3ed..f31677f4634f4a8f93617186d5e2427071828641 100644
---- a/apps/desktop/src/lib/realtime-socket-turns.ts
-+++ b/apps/desktop/src/lib/realtime-socket-turns.ts
-@@ -12,6 +12,10 @@ const USER_TURN_SETTLE_MS = 1_500
- export type TurnKind = 'close' | 'nudge' | 'progress'
- 
- /** A turn waiting for the slot: `run` sends its instruction and asks for its response together. */
-+export interface DelegationReading {
-+  cancelled: boolean
-+}
-+
- interface DeferredTurn {
-   kind: TurnKind
-   run: () => void
-@@ -39,10 +43,12 @@ export class ResponseTurns {
-   private slot: 'active' | 'free' | 'requested' = 'free'
-   private activeResponseId = ''
-   private ackTimer: number | undefined = undefined
--  private readonly speechQueue: Array<{ relayed: boolean; text: string }> = []
-+  private readonly speechQueue: Array<{ relayed: boolean; text: string; reading?: DelegationReading }> = []
-   /** The response being asked for reads out text Hermes handed over, and the responses that did. */
-   private requestingRelayed = false
-   private readonly relayedResponses = new Set<string>()
-+  private requestingReading?: DelegationReading
-+  private readonly responseReadings = new Map<string, DelegationReading>()
-   /** Turns started one at a time, in order, once the slot is free and the user is not talking. */
-   private readonly deferred: DeferredTurn[] = []
-   private userSpeaking = false
-@@ -77,9 +83,25 @@ export class ResponseTurns {
-     return this.relayedResponses.has(responseId || this.activeResponseId)
-   }
- 
-+  readingForResponse(responseId?: string): DelegationReading | undefined {
-+    return this.responseReadings.get(responseId || this.activeResponseId)
-+  }
-+
-+  dropReading(reading: DelegationReading): void {
-+    reading.cancelled = true
-+    const kept = this.speechQueue.filter(entry => entry.reading !== reading)
-+    this.speechQueue.splice(0, this.speechQueue.length, ...kept)
-+  }
-+
-   responseCreated(responseId: string): void {
-     window.clearTimeout(this.ackTimer)
- 
-+    if (this.requestingReading && responseId && !this.responseReadings.has(responseId)) {
-+      // Keep cancelled response identities for the life of this socket; a later
-+      // speak or response.done cannot make a delayed frame audible again.
-+      this.responseReadings.set(responseId, this.requestingReading)
-+    }
-+    this.requestingReading = undefined
-     if (this.slot === 'requested' && this.requestingRelayed && responseId) {
-       this.relayedResponses.add(responseId)
- 
-@@ -147,7 +169,7 @@ export class ResponseTurns {
-   /** The reply's next sentence in the voice. A new one would cut off the one still being spoken,
-    *  and a second response is refused while one runs, so each waits for the last. `relayed`: the
-    *  text is Hermes' (its answer), not a line of the voice's own (the greeting). */
--  speak(text: string, relayed = false): void {
-+  speak(text: string, relayed = false, reading?: DelegationReading): void {
-     const trimmed = text.trim()
- 
-     if (!trimmed) {
-@@ -162,12 +184,12 @@ export class ResponseTurns {
-     }
- 
-     if (!this.canStartTurn() || this.speechQueue.length > 0) {
--      this.speechQueue.push({ relayed, text: trimmed })
-+      this.speechQueue.push({ relayed, text: trimmed, reading })
- 
-       return
-     }
- 
--    this.sayLine(trimmed, relayed)
-+    this.sayLine(trimmed, relayed, reading)
-   }
- 
-   /** Ask the model for a turn now, or once the slot is free and the user is not talking. `note`
-@@ -223,7 +245,8 @@ export class ResponseTurns {
-     this.deferred.splice(0, this.deferred.length, ...kept)
-   }
- 
--  private reserveSlot(relayed = false): void {
-+  private reserveSlot(relayed = false, reading?: DelegationReading): void {
-+    this.requestingReading = reading
-     this.requestingRelayed = relayed
-     this.slot = 'requested'
-     this.activeResponseId = ''
-@@ -245,7 +268,7 @@ export class ResponseTurns {
-   }
- 
-   /** Whether a turn of ours may start now: the slot is free and the user neither talks nor awaits an answer. */
--  private canStartTurn(): boolean {
-+  canStartTurn(): boolean {
-     return this.slot === 'free' && !this.userSpeaking && this.userTurn === 'idle'
-   }
- 
-@@ -259,7 +282,7 @@ export class ResponseTurns {
-     const queued = this.speechQueue.shift()
- 
-     if (queued) {
--      this.sayLine(queued.text, queued.relayed)
-+      this.sayLine(queued.text, queued.relayed, queued.reading)
- 
-       return
-     }
-@@ -267,9 +290,9 @@ export class ResponseTurns {
-     this.deferred.shift()?.run()
-   }
- 
--  private sayLine(text: string, relayed: boolean): void {
-+  private sayLine(text: string, relayed: boolean, reading?: DelegationReading): void {
-     // Each line runs as one full response (created → done); it holds the slot from now.
--    this.reserveSlot(relayed)
-+    this.reserveSlot(relayed, reading)
-     this.io.say(text)
-   }
- }
-diff --git a/apps/desktop/src/lib/voice-live-commentary.ts b/apps/desktop/src/lib/voice-live-commentary.ts
-index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f440289a90386 100644
---- a/apps/desktop/src/lib/voice-live-commentary.ts
-+++ b/apps/desktop/src/lib/voice-live-commentary.ts
-@@ -48,6 +48,10 @@ export class LiveCommentaryQueue {
-     private readonly onStarted?: (ids: number[]) => void
-   ) {}
- 
-+  get idle(): boolean {
-+    return this.reading === null && this.queue.length === 0
-+  }
-+
-   /** Hand `content` to the voice now, or once it has finished the reading it is voicing. Returns
-    *  the hand-off's id, which `onStarted` / `onAbandoned` report it by. */
-   say(delegationId: null | string, content: string): number {
-diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
-index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..6bec36ee5edb78cb90e8e3a159c09f574b6a2b30 100644
---- a/apps/desktop/src/lib/voice-live.ts
-+++ b/apps/desktop/src/lib/voice-live.ts
-@@ -214,6 +214,9 @@ export interface VoiceLiveTransport {
-   /** Returns the hand-off's id when the transport reports its readings (`onSpeechHeard` /
-    *  `onSpeechUnheard`); without one the hand-off counts as heard. */
-   speak(delegationId: null | string, content: string): number | void
-+  /** No queued or starting output that has yet to raise the audio meter. */
-+  delegationSpeechReady?(): boolean
-+  cancelDelegationSpeech?(): void
-   /** Say one short "still working" line now, from the latest status note (null: none yet). */
-   progress(delegationId: null | string, note: null | string): void
-   /** The start of a long answer was spoken: close it in a sentence or two and point to the chat. */
-@@ -572,6 +575,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
-   private audioContext: null | AudioContext = null
-   private lastSpeaking = false
-   private micMuted = false
-+  /** GPT-Live has a shared, untagged output track. Keep a cancelled hand-off
-+   *  muted until its output has actually arrived and drained. */
-+  private delegationReading: { id: number; audioStarted: boolean; cancelled: boolean } | null = null
-+  private inputSpeechAt = 0
-   /** Reads the user talking over the voice off an uncancelled twin of the mic (voice-talk-over). */
-   private talkOverTap: null | TalkOverTap = null
-   /** The voice muted in place (locally: GPT-Live's own cut still truncates its reply) the moment
-@@ -580,7 +587,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
-    *  words GPT-Live kept talking through (a backchannel). */
-   private readonly talkOver = new TalkOverHold(silenced => {
-     // Hung up: the voice stays silent whatever the hold says.
--    this.audio.muted = silenced || this.hangingUp
-+    this.audio.muted = silenced || this.hangingUp || Boolean(this.delegationReading?.cancelled)
-   })
-   /** The user hung up: terminal for media. Set before any release starts; every unmute path and
-    *  every late capture checks it. */
-@@ -712,6 +719,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
-     this.handlers.onMicStream?.(microphone)
-     const tapIO = {
-       muted: () => this.micMuted,
-+      onQuietFloorInput: () => { this.inputSpeechAt = Date.now() },
-       onTalkOver: () => {
-         if (!this.hangingUp && !this.finalized) {
-           this.talkOver.heard()
-@@ -837,7 +845,11 @@ export class VoiceLiveSession implements VoiceLiveTransport {
-         const loud = peak > 6
-         quietFrames = loud ? 0 : quietFrames + 1
- 
-+        const reading = this.delegationReading
-         if (loud) {
-+          if (reading) {
-+            reading.audioStarted = true
-+          }
-           this.commentary.voiceHeard()
-         }
-         const speaking = loud || quietFrames < 4
-@@ -849,6 +861,12 @@ export class VoiceLiveSession implements VoiceLiveTransport {
- 
-         // The reply the user talked over was cut (or ended): what comes next is heard.
-         if (!speaking) {
-+          // Quiet alone is not evidence that an unseen reading was cut. The
-+          // commentary start timeout is a queue hint, not a media boundary.
-+          if (reading?.audioStarted && (reading.cancelled || this.commentary.idle)) {
-+            this.delegationReading = null
-+            this.audio.muted = this.hangingUp || this.talkOver.silenced
-+          }
-           this.talkOver.release()
-         }
-       }, 100)
-@@ -1006,8 +1024,26 @@ export class VoiceLiveSession implements VoiceLiveTransport {
- 
-   /** A result the voice should say aloud (GPT-Live is trained to paraphrase it; the persona's
-    *  result policy asks for it as given): what it says next is that result. */
-+  delegationSpeechReady(): boolean {
-+    return this.commentary.idle && !this.delegationReading?.cancelled && Date.now() - this.inputSpeechAt >= 900
-+  }
-+
-+  cancelDelegationSpeech(): void {
-+    const reading = this.delegationReading
-+    if (reading && !reading.cancelled) {
-+      reading.cancelled = true
-+      this.audio.muted = true
-+      this.commentary.drop([reading.id])
-+    }
-+  }
-+
-   speak(delegationId: null | string, content: string): number {
--    return this.commentary.say(delegationId, content)
-+    const id = this.commentary.say(delegationId, content)
-+    // Only the patch's unsolicited hand-offs have no live delegation id.
-+    if (delegationId === null && !this.delegationReading?.cancelled) {
-+      this.delegationReading = { id, audioStarted: false, cancelled: false }
-+    }
-+    return id
-   }
- 
-   dropQueuedSpeech(ids?: readonly number[]): void {
-diff --git a/apps/desktop/src/lib/voice-talk-over.ts b/apps/desktop/src/lib/voice-talk-over.ts
-index 7ad37ecea137db0564e229e2df15c70ce13a328f..eeab00c17f49ac0065ecd65ba96eb8bafe437c67 100644
---- a/apps/desktop/src/lib/voice-talk-over.ts
-+++ b/apps/desktop/src/lib/voice-talk-over.ts
-@@ -197,6 +197,8 @@ export interface TalkOverTapIO {
-   voiceAudible: () => boolean
-   /** ~200 ms of the user talking over the audible voice, read off the uncancelled twin. */
-   onTalkOver: () => void
-+  /** Optional activity gate for a proactive voice message; audio is never retained. */
-+  onQuietFloorInput?: () => void
-   /** The user muted the call: both captures read as silence, which is not "no echo". */
-   muted: () => boolean
- }
-@@ -213,14 +215,17 @@ export async function openTalkOverTap(stream: MediaStream, io: TalkOverTapIO): P
- 
-   const twin = await openUncancelled()
- 
--  if (!twin) {
-+  if (!twin && !io.onQuietFloorInput) {
-     return null
-   }
- 
-   let context: AudioContext | null = null
- 
-   const frames = {
--    onFrame: (_frame: Float32Array, talk: TalkFrame) => {
-+    onFrame: (frame: Float32Array, talk: TalkFrame) => {
-+      if (io.onQuietFloorInput && !io.voiceAudible() && rms(frame) >= SPEECH_RMS) {
-+        io.onQuietFloorInput()
-+      }
-       if (talk.talkOver) {
-         io.onTalkOver()
-       }
-@@ -230,12 +235,12 @@ export async function openTalkOverTap(stream: MediaStream, io: TalkOverTapIO): P
- 
-   const release = () => {
-     void context?.close().catch(() => undefined)
--    twin.getTracks().forEach(track => track.stop())
-+    twin?.getTracks().forEach(track => track.stop())
-   }
- 
-   try {
-     context = openTapContext()
--    const node = cutMicFrames(context, TAP_RATE, [stream, twin], frames, io.muted)
-+    const node = cutMicFrames(context, TAP_RATE, twin ? [stream, twin] : [stream], frames, io.muted)
- 
-     return {
-       close: () => {

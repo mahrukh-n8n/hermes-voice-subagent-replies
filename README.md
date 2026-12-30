@@ -1,6 +1,15 @@
 # Hermes: speak async subagent replies during a voice call
 
-A subagent finishing in the background can start a new Hermes turn. Without this patch its reply appears in chat, but a call only speaks the turns it submitted. The patch watches the `async_delegation_complete` start and hands only the final visible assistant reply to the active call's existing voice engine. It does not read the completion card, send a new prompt, or change ordinary call replies. It queues updates until the floor is quiet. Mute, hang-up, chat changes and gateway reconnects discard stale updates. These completion turns are excluded from generic auto-read so a second window cannot read them separately; their text and manual read-aloud remain available. Webapp tabs use a same-origin speech claim and leave the reply as text if browser locking or storage is unavailable.
+A subagent finishing in the background can start a new Hermes turn. Its reply appears in chat in every mode. Only a **Chained** call queues the final visible reply for speech; it does not read the completion card or send another prompt. The queue waits for a quiet moment, and mute, hang-up, chat changes and reconnect discard stale entries. A shared claim prevents two windows from reading the same reply; Webapp playback falls back to text if browser locking or storage is unavailable. Manual read-aloud remains available.
+
+| Voice mode | Subagent reply | Why |
+| --- | --- | --- |
+| Chained | Text + speech | Hermes sends the reply to its existing text-to-speech player. |
+| GPT-Live | Text only | Hermes can't reliably tell that someone is already speaking before it hands over the reply. |
+| Gemini Live | Text only | If the provider starts a turn but never signals that it ended, later Hermes replies can stay queued. |
+| Realtime (Grok / ElevenLabs) | Text only | If the provider acknowledges a reading but never marks it done, later Hermes replies can stay queued. |
+
+Ordinary live replies still use the upstream provider path. The live voice model can reword them, and an interruption before the first audio may not stop a reply from starting late. Neither limit is a reason to withhold the full written reply.
 
 **Supported source:** Hermes Agent **1.1.2**, upstream commit `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The patch matches the Docker install stamp and the public checkout at that commit. The target's source files must also match `baseline.json` byte for byte. No settings, data or compiled assets are patched. The Hermes source in the patch is MIT-licensed; see `LICENSE`.
 
@@ -24,14 +33,12 @@ Use Node 26 and Hermes's pinned pnpm 12.15.0. From the **full Hermes Git checkou
 ```sh
 pnpm install --frozen-lockfile --filter hermes... --filter ./tests-js --filter ./apps/bootstrap-installer
 cd apps/desktop
-pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/app/session/hooks/use-session-actions src/lib/delegation-late-audio src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=6
+pnpm exec vitest run src/app/chat/composer/hooks src/app/session/hooks/use-message-stream src/app/session/hooks/use-session-actions src/lib/voice-live src/lib/voice-talk-over src/lib/realtime-socket src/lib/gemini-live --maxWorkers=3
 pnpm run typecheck
 pnpm run build:webapp
 ```
 
 Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. **Real audio and two real browser windows have not been tested.** To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
-
-In **GPT-Live**, the patch routes the reply to the call so it can be heard, but the voice model can still reword it. It does not guarantee exact wording. **Chained mode** is safer when exact wording matters because it sends the reply text directly to text-to-speech. GPT-Live also uses one untagged audio track: after cancelling before audio, the client stays muted until it observes output drain. If the provider silently drops the cancelled reading, the first later audio burst may be muted instead; there is no per-reading playback acknowledgement on this transport.
 
 ## After a Hermes update
 
