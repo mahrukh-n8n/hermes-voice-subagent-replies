@@ -6,7 +6,7 @@
 
 ## Why this patch
 
-In supported call modes, Hermes waits for detected quiet, then hands the final reply to the call's speech path once. It doesn't read the completion card or send a new Hermes prompt. The full reply remains in chat.
+In supported call modes, Hermes waits for detected quiet, then hands the final reply to the call's speech path. It doesn't read the completion card or send a new Hermes prompt. The full reply remains in chat.
 
 Mute, hang-up, chat changes and reconnect discard queued updates. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. When strict arbitration is available, idle auto-read and supported calls share the same claim so both don't play the reply. Outside calls, the existing auto-read setting still applies. Manual read-aloud remains available.
 
@@ -18,6 +18,14 @@ Mute, hang-up, chat changes and reconnect discard queued updates. Webapp handoff
 | Realtime (Grok / ElevenLabs) | Text only | No handoff to the live model; ordinary speech is unchanged. |
 
 The live model may reword the reply. An unsolicited update can coincide with the start of speech more often than an answer to a question, even after waiting for detected quiet. See [known voice limits](KNOWN_ISSUES.md) and the [Webapp deployment handoff](DEPLOYMENT.md).
+
+## Background replies going unheard (GPT-Live)
+
+In a simulation, GPT-Live accepted a background reply but never started speaking. Hermes gave up after 2.5 seconds without retrying. It now resends once at the next detected quiet moment. It skips the retry if it detects voice or you speak, mute, hang up, change chat, the connection changes, or 90 seconds pass. If the first send starts speaking after the retry goes out, you may rarely hear the reply twice. There is no second retry.
+
+On 30 Dec 2026, a real GPT-Live call spoke a background reply about 1.3 seconds after the first send. The trace showed no retry. The retry was verified only in simulation, and the cause of earlier silent replies is unknown.
+
+To troubleshoot, add `?voiceTrace=1` before `#` in the Webapp URL, then open **Local voice trace**. It records only event names and relative times.
 
 **Supported source:** Hermes Agent **1.1.2**, upstream commit `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The patch matches the Docker install stamp and the public checkout at that commit. The target's source files must also match `baseline.json` byte for byte. No settings, data or compiled assets are patched. The Hermes source in the patch is MIT-licensed; see `LICENSE`.
 
@@ -46,7 +54,7 @@ pnpm run typecheck
 pnpm run build:webapp
 ```
 
-Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. **Real audio and two real browser windows have not been tested.** To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
+Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. The live call above tested first-send playback only; real retry playback and two-window arbitration have not been verified. To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
 
 ## After a Hermes update
 

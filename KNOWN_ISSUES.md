@@ -1,6 +1,12 @@
 # Known voice limits
 
-The full final reply always appears in chat. Spoken updates in Gemini Live and GPT-Live use the same live model and reply path as answers you asked for. These limits were accepted for this version. Tests used simulated provider events and audio signals, not a real call.
+The full final reply remains in chat. Spoken updates in Gemini Live and GPT-Live use the same live model and reply path as answers you asked for.
+
+## Unheard GPT-Live background replies
+
+A simulated provider accepted a background reply without starting speech. Hermes previously gave up after 2.5 seconds. It now retries once at the next detected quiet moment. It skips the retry if it detects voice or you speak, mute, hang up, change chat, the connection changes, or the reply is 90 seconds old. If the first send starts speaking after the retry goes out, you may rarely hear the reply twice. Playback is not guaranteed.
+
+On 30 Dec 2026, one real GPT-Live call played a background reply about 1.3 seconds after the first send, with no retry. The retry was verified only in simulation; the cause of earlier silent replies remains unknown. Open the Webapp with `?voiceTrace=1` before `#` and expand **Local voice trace** to see event names and relative times only. Chained and Gemini Live speech are unchanged by the retry; Realtime background replies remain text-only.
 
 | Mode | When it happens and what you notice | What to do | Evidence |
 | --- | --- | --- | --- |

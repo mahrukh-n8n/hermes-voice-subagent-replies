@@ -37,9 +37,13 @@ def verify_backup(directory, operation, side):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(f'Usage: {sys.argv[0]} /path/to/exact/hermes/git-checkout')
+    if len(sys.argv) not in (2, 3):
+        sys.exit(f'Usage: {sys.argv[0]} /path/to/exact/hermes/git-checkout [expected-patched-ref]')
     origin = Path(sys.argv[1]).resolve(strict=True)
+    expected_tree = (
+        run('git', '-C', str(origin), 'rev-parse', f'{sys.argv[2]}^{{tree}}').strip()
+        if len(sys.argv) == 3 else None
+    )
     with tempfile.TemporaryDirectory(prefix='hermes-voice-rehearsal-') as scratch:
         directory = Path(scratch)
         root = directory / 'source'
@@ -55,6 +59,11 @@ def main():
         assert not backups.exists()
         print(invoke('apply').splitlines()[-1])
         hashes_match(root, 'after')
+        if expected_tree:
+            run('git', '-C', str(root), 'add', '-A')
+            assert run('git', '-C', str(root), 'write-tree').strip() == expected_tree
+            run('git', '-C', str(root), 'reset', '--quiet', 'HEAD', '--')
+            print(f'Full patched tree matches {expected_tree}')
         verify_backup(backups, 'apply', 'before')
         assert ', patched' in invoke('check')
         assert 'already patched' in invoke('apply', code=1)

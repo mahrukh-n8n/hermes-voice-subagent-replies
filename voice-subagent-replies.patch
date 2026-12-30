@@ -1,3 +1,15 @@
+diff --git a/KNOWN_ISSUES.md b/KNOWN_ISSUES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..17b88b65a0da8c12aa6d97bb511a2333d20e27ce
+--- /dev/null
++++ b/KNOWN_ISSUES.md
+@@ -0,0 +1,6 @@
++# Known voice limits — GPT-Live retry overlay
++
++- GPT-Live can acknowledge a background result without starting speech. This overlay follows ordinary GPT-Live replies: after 2.5 seconds with no detected output, it tries once more at the next quiet opportunity in the original call. This is not a guarantee of playback. The first append cannot be cancelled reliably; if it starts after the second has been sent, the caller can rarely hear the result twice. The chat reply is unchanged.
++- A late output signal, new user speech, muting, hanging up, a changed chat, a replaced socket/call, or the existing 90-second queue deadline drops the waiting retry. Speech suppression uses observed output/transcript and trusted mic activity where available; no client can act on speech it has not detected. Already accepted audio can still play after mute or interruption.
++- Verification used the real renderer client on a fake WebRTC data channel and simulated time. Actual provider timings, resumed calls, device playback and how often late double readings occur have not been tested live.
++- The overlay does not change the ordinary GPT-Live retry ledger, Gemini Live or Chained voice behavior. Other published b5157 voice limitations remain in effect.
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..0d61cbdc467482c0ae0c73b5445f0a82850df9ab
@@ -561,6 +573,437 @@ index 0000000000000000000000000000000000000000..6c5dbab173905462838053456ce96f2d
 +  await tick()
 +  expect(h.play).toHaveBeenCalledTimes(1)
 +})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/gpt-delegation-retry.ts b/apps/desktop/src/app/chat/composer/hooks/gpt-delegation-retry.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1ce017d69e9a252d9bdc8bafb8aeb8656ec1372
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/gpt-delegation-retry.ts
+@@ -0,0 +1,111 @@
++import type { GptRetryDrop } from '@/lib/delegation-replies'
++import type { CommentaryRetired } from '@/lib/voice-live-commentary'
++import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
++
++interface RetryTarget {
++  guard: () => GptRetryDrop | null
++  quiet: () => boolean
++  send: () => number | void
++}
++
++/** One already-claimed background result. A retry never takes a second claim or joins the
++ * ordinary task's ledger. The actual speak() path and lack of provider cancellation are shared. */
++export class GptDelegationRetry {
++  private current: (RetryTarget & { id: number; stage: 'first' | 'waiting' | 'retry' }) | null = null
++  private timer: ReturnType<typeof setInterval> | undefined
++
++  get pending(): boolean {
++    this.prune()
++    return this.current !== null
++  }
++
++  /** Reuse the commentary queue's existing clock while it owns a reading, and the
++   * existing retry poll when waiting. Never reserve the floor beyond the original lease. */
++  prune(): boolean {
++    const reason = this.current?.guard()
++    if (reason) this.drop(reason)
++    return this.current !== null
++  }
++
++  retired(ids: number[], reason: CommentaryRetired): void {
++    const entry = this.current
++    if (!entry) return
++    if (reason === 'replaced') {
++      this.abandoned(ids)
++    } else if (reason !== 'dropped' || ids.includes(entry.id)) {
++      if (reason === 'disposed') this.drop('gpt-retry-drop-call')
++      else {
++        trace('gpt-retry-drop-commentary')
++        this.clear()
++      }
++    }
++  }
++
++  track(id: number, target: RetryTarget): void {
++    this.current = { ...target, id, stage: 'first' }
++  }
++
++  private clear(): void {
++    clearInterval(this.timer)
++    this.timer = undefined
++    this.current = null
++  }
++
++  drop(reason: GptRetryDrop): void {
++    if (!this.current) return
++    if (this.current.stage !== 'retry' || reason === 'gpt-retry-drop-expired') trace(reason)
++    this.clear()
++  }
++
++  /** Also called for untagged output after the first reading timed out. It may be late audio
++   * from that reading, or ordinary voice output; either retires the retry. */
++  heard(): void {
++    if (this.current?.stage === 'waiting') this.drop('gpt-retry-drop-voice')
++    else if (this.current) this.clear()
++  }
++
++  abandoned(ids: number[]): boolean {
++    const entry = this.current
++    if (!entry || !ids.includes(entry.id)) return false
++    if (entry.stage === 'waiting') return true
++    if (entry.stage === 'retry') {
++      trace('gpt-retry-unheard')
++      this.clear()
++      return true
++    }
++    const reason = entry.guard()
++    if (reason) {
++      this.drop(reason)
++      return true
++    }
++    entry.stage = 'waiting'
++    trace('gpt-retry-queued')
++    // Like an ordinary finished reply's retry, wait for the next 200 ms quiet poll. In
++    // particular, never append from inside the commentary queue's abandonment callback.
++    this.timer = setInterval(() => {
++      if (this.current !== entry) return
++      const invalid = entry.guard()
++      if (invalid) {
++        this.drop(invalid)
++        return
++      }
++      if (!entry.quiet()) return
++      clearInterval(this.timer)
++      this.timer = undefined
++      entry.stage = 'retry'
++      try {
++        const sent = entry.send()
++        if (typeof sent === 'number') {
++          entry.id = sent
++          trace('gpt-retry-sent')
++          return
++        }
++      } catch {
++        // It may have partially reached the provider. Never send a third time.
++      }
++      trace('gpt-retry-unheard')
++      this.clear()
++    }, 200)
++    return true
++  }
++}
+diff --git a/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx b/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2ff408815
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx
+@@ -0,0 +1,308 @@
++// @vitest-environment jsdom
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++import { renderMessageStream, type GatewayFrame } from '@/app/session/hooks/use-message-stream/test-harness'
++import { useVoiceLiveConversation } from './use-voice-live-conversation'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++import { VoiceLiveSession } from '@/lib/voice-live'
++import { installVoiceReplyTrace } from '@/lib/voice-reply-trace'
++import { noteGatewaySocketState } from '@/store/gateway-socket-states'
++
++const route = vi.hoisted(() => ({ socket: { onState: () => () => {} } }))
++vi.mock('@/store/gateway', async load => {
++  const actual = await load<typeof import('@/store/gateway')>()
++  return { ...actual, gatewayRouteState: (...args: Parameters<typeof actual.gatewayRouteState>) =>
++    ({ ...actual.gatewayRouteState(...args), gateway: route.socket, open: true }) }
++})
++
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'fixture-chat' }
++const final = 'Synthetic check passed.'
++const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
++let wireProtocol: 'live' | 'frameless_bidi'
++let push: (frame: object) => void
++let sent: Array<Record<string, unknown>>
++let rtcStarts: number
++beforeEach(() => {
++  vi.useFakeTimers()
++  wireProtocol = 'live'
++  sent = []
++  rtcStarts = 0
++  const target = new EventTarget()
++  push = frame => target.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
++  const channel = Object.assign(target, {
++    readyState: 'open', close: () => {}, send: (data: string) => sent.push(JSON.parse(data))
++  })
++  vi.stubGlobal('RTCPeerConnection', class extends EventTarget {
++    localDescription = { sdp: 'v=0\r\n' }
++    iceGatheringState = 'complete'
++    addTrack() {}
++    close() {}
++    createDataChannel() { rtcStarts++; return channel }
++    async createOffer() { return {} }
++    async setLocalDescription() {}
++    async setRemoteDescription() {}
++  })
++  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
++    getUserMedia: async () => {
++      const track = { enabled: true, getSettings: () => ({}), stop: () => {} }
++      return { getAudioTracks: () => [track], getTracks: () => [track] }
++    }
++  } })
++  vi.stubGlobal('hermesDesktop', { api: async () => ({ ok: true, session: { id: 'fixture' }, protocol: wireProtocol, transport: { sdp: 'answer', type: 'answer' } }) })
++  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
++  document.documentElement.dataset.hermesDesktopHost = 'browser'
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn(async (_: string, cb: () => boolean) => cb()) } })
++  window.localStorage.clear()
++})
++afterEach(() => {
++  cleanup()
++  document.querySelector('[aria-label="Local voice trace"]')?.querySelectorAll('button').item(1)?.click()
++  history.replaceState(null, '', '/')
++  delete document.documentElement.dataset.hermesDesktopHost
++  Reflect.deleteProperty(navigator, 'mediaDevices')
++  Reflect.deleteProperty(navigator, 'locks')
++  window.localStorage.clear()
++  vi.restoreAllMocks()
++  vi.unstubAllGlobals()
++  vi.useRealTimers()
++})
++
++async function call() {
++  const stream = renderMessageStream(scope.sessionId)
++  let seq = 0
++  let generation = 0
++  let ordinary: null | { bubbles: { correction: number; id: string; text: string }[]; corrections: number; id: string; pending: boolean; text: string } = null
++  const submit = vi.fn()
++  const hook = renderHook(({ blocked, sessionId }) => {
++    const live = useVoiceLiveConversation({
++      busy: blocked || stream.state().busy, enabled: true, mode: 'gpt-live',
++      consumePendingResponse: () => { ordinary = null }, onSubmit: submit, pendingResponse: () => ordinary, seedHistory: () => []
++    })
++    useDelegationReplyQueue({
++      active: true, engine: 'gpt-live', muted: live.muted, scope: { ...scope, sessionId }, ownerHeld: () => true,
++      liveConnection: live.delegationReplyConnection, ready: live.delegationReplyReady, play: live.playDelegationReply
++    })
++    return live
++  }, { initialProps: { blocked: false, sessionId: scope.sessionId } })
++  await act(async () => { await hook.result.current.start() })
++  act(() => push({ type: 'session.started', session: { id: 'fixture' } }))
++  expect(hook.result.current.delegationReplyConnection()).not.toBeNull()
++  function turn(delegation: boolean, text = final) {
++    const n = ++generation
++    const wire = `wire-${n}`
++    const admission = `admission-${n}`
++    const frame = ([type, payload]: GatewayFrame) => stream.handleEvent({
++      type, payload, session_id: scope.sessionId, connectionId: scope.connectionId, profile: scope.profile,
++      authority_epoch: 1, execution_generation: n, admission_id: admission, replay_epoch: 'fixture', seq: ++seq
++    })
++    act(() => {
++      frame(['message.start', { turn_id: wire, admission_id: admission, text: 'Synthetic request', ...(delegation ? {
++        display_kind: 'async_delegation_complete', display_text: 'Synthetic card'
++      } : {}) }])
++      frame(['message.delta', { turn_id: wire, segment: 0, offset: 0, text }])
++      frame(['message.complete', { status: 'complete', admission_id: admission, text,
++        persisted_turn: { complete: true, final_assistant_row_id: 100 + n } }])
++    })
++    expect(stream.state().messages.some(m => m.rowId === 100 + n && !m.pending)).toBe(true)
++  }
++  return {
++    hook, turn, submit, sync: (blocked = false, sessionId = scope.sessionId) => hook.rerender({ blocked, sessionId }),
++    setOrdinary: (text: string) => {
++      ordinary = { bubbles: [{ correction: 0, id: 'ordinary-visible', text }], corrections: 0, id: 'ordinary-visible', pending: false, text }
++    }
++  }
++}
++const appends = () => sent.filter(f => f.type === 'session.commentary.append' || f.channel === 'speakable')
++const heard = () => act(() => push({ type: 'session.output_transcript.delta', delta: 'Synthetic audible signal.' }))
++
++it.each([
++  ['live', 10_000, 300_000, 480_000], ['live', 480_000, 300_000, 10_000],
++  ['frameless_bidi', 10_000, 300_000, 480_000], ['frameless_bidi', 480_000, 300_000, 10_000]
++] as const)('%s sends all three equal results after %d, %d and %d ms on one peer', async (protocol, a, b, c) => {
++  wireProtocol = protocol
++  const h = await call()
++  for (const [i, delay] of [a, b, c].entries()) {
++    h.turn(false, 'Synthetic ordinary answer.')
++    heard() // ordinary provider output, not a subagent retry
++    h.sync()
++    await tick(delay)
++    h.turn(true)
++    h.sync()
++    await tick(1_900)
++    expect(appends()).toHaveLength(i + 1)
++    expect(appends().at(-1)?.content).toEqual(protocol === 'live' ? final : [{ type: 'input_text', text: final }])
++    heard()
++    await tick(2_000)
++  }
++  expect(rtcStarts).toBe(1)
++})
++
++it('resends one acknowledged silent background result and hears the second append', async () => {
++  history.replaceState(null, '', '/?voiceTrace=1')
++  installVoiceReplyTrace()
++  const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
++  panel.open = true
++  const h = await call()
++  h.turn(true)
++  h.sync()
++  await tick(900)
++  const first = appends()[0]
++  expect(first).toMatchObject({ type: 'session.commentary.append', delegation_id: null })
++  act(() => push({ type: 'session.commentary.appended', client_event_id: first.event_id }))
++  await tick(3_000)
++  expect(appends().map(f => f.content)).toEqual([final, final])
++  heard()
++  await tick(6_000)
++  expect(appends()).toHaveLength(2)
++  expect(navigator.locks.request).toHaveBeenCalledTimes(1)
++  const trace = panel.querySelector('pre')!.textContent!
++  expect(trace).toMatch(/live-handoff[\s\S]*gpt-provider-ack[\s\S]*gpt-reading-abandoned[\s\S]*gpt-retry-queued[\s\S]*gpt-retry-sent[\s\S]*gpt-reading-heard/)
++  expect(trace).not.toMatch(/Synthetic|wire-1|fixture-chat|say_/)
++})
++
++it('stops after one retry when both appends are unheard', async () => {
++  const h = await call()
++  h.turn(true)
++  h.sync()
++  await tick(9_000)
++  expect(appends().map(f => f.content)).toEqual([final, final])
++  expect(h.hook.result.current.delegationReplyReady()).toBe(true)
++})
++
++it.each(['late-voice', 'user', 'mute', 'hangup', 'chat', 'socket', 'call'] as const)('drops a pending retry on %s', async cause => {
++  history.replaceState(null, '', '/?voiceTrace=1')
++  installVoiceReplyTrace()
++  const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
++  panel.open = true
++  const h = await call()
++  h.turn(true)
++  h.sync()
++  await tick(900)
++  h.sync(true)
++  await tick(2_600)
++  expect(panel.querySelector('pre')!.textContent).toContain('gpt-retry-queued')
++  if (cause === 'late-voice') heard()
++  if (cause === 'user') act(() => push({ type: 'session.input_transcript.delta', delta: 'Synthetic new request.' }))
++  if (cause === 'mute') act(() => h.hook.result.current.toggleMute())
++  if (cause === 'hangup') await act(async () => { await h.hook.result.current.end() })
++  if (cause === 'chat') h.sync(true, 'different-chat')
++  if (cause === 'socket') act(() => { route.socket = { onState: () => () => {} }; noteGatewaySocketState() })
++  if (cause === 'call') act(() => push({ type: 'session.closed', reason: 'connection_lost' }))
++  h.sync()
++  await tick(7_000)
++  expect(appends()).toHaveLength(1)
++  expect(panel.querySelector('pre')!.textContent).toContain(`gpt-retry-drop-${cause === 'late-voice' ? 'voice' : cause}`)
++})
++
++it('keeps two simultaneous completions separate and admits an ordinary answer afterwards', async () => {
++  const h = await call()
++  h.turn(true, 'First synthetic notice.')
++  h.turn(true, 'Second synthetic notice.')
++  h.sync()
++  await tick(3_800)
++  expect(appends().map(f => f.content)).toEqual(['First synthetic notice.', 'First synthetic notice.'])
++  heard()
++  await tick(2_000)
++  expect(appends().at(-1)?.content).toBe('Second synthetic notice.')
++  heard()
++  await tick(2_000)
++  act(() => {
++    push({ type: 'session.input_transcript.delta', start_ms: 100, end_ms: 600, delta: 'What is twice four?' })
++    push({ type: 'session.delegation.created', delegation: { id: 'later-ordinary', target: 'client', type: 'delegation' } })
++  })
++  await tick(2_000)
++  expect(h.submit).toHaveBeenCalledTimes(1)
++  h.sync(true)
++  h.turn(false, 'The answer is eight.')
++  h.setOrdinary('The answer is eight.')
++  h.sync()
++  await tick(2_000)
++  expect(appends().at(-1)).toMatchObject({ delegation_id: 'later-ordinary', content: 'The answer is eight.' })
++})
++
++it('sends an ordinary assigned result with its provider ID and retries it once after missing output', async () => {
++  const h = await call()
++  act(() => {
++    push({ type: 'session.input_transcript.delta', start_ms: 100, end_ms: 600, delta: 'What is twice three?' })
++    push({ type: 'session.delegation.created', delegation: { id: 'ordinary-id', target: 'client', type: 'delegation' } })
++  })
++  await tick(2_000)
++  expect(h.submit).toHaveBeenCalledTimes(1)
++  h.sync(true)
++  h.turn(false, 'The answer is six.')
++  h.setOrdinary('The answer is six.')
++  h.sync()
++  await tick(1_800)
++  expect(appends().filter(f => f.delegation_id === 'ordinary-id')).toHaveLength(1)
++  await tick(7_500)
++  expect(appends().filter(f => f.delegation_id === 'ordinary-id').map(f => f.content)).toEqual(['The answer is six.', 'The answer is six.'])
++})
++
++it('releases a silent background reading replaced by an ordinary resend on the same peer', async () => {
++  const speak = vi.spyOn(VoiceLiveSession.prototype, 'speak')
++  const h = await call()
++  h.turn(true, 'Replaced synthetic notice.')
++  h.sync()
++  await tick(900)
++  expect(appends().map(f => f.content)).toEqual(['Replaced synthetic notice.'])
++  // An already scheduled ordinary retry can send before the background reading starts.
++  const client = speak.mock.contexts[0] as VoiceLiveSession
++  act(() => client.speak('ordinary-retry', 'Existing ordinary resend.'))
++  await tick(100_000) // both appends remain silent
++  h.turn(true, 'Later synthetic notice.')
++  h.sync()
++  await tick(1_000)
++  expect(appends().at(-1)?.content).toBe('Later synthetic notice.')
++  expect(appends().filter(f => f.delegation_id === 'ordinary-retry')).toHaveLength(1)
++  expect(appends().filter(f => f.content === 'Replaced synthetic notice.')).toHaveLength(2)
++})
++
++it.each(['drop', 'clear', 'keepOnly'] as const)('releases an in-flight background slot on %s', async action => {
++  const speak = vi.spyOn(VoiceLiveSession.prototype, 'speak')
++  const h = await call()
++  h.turn(true, 'Discarded synthetic notice.')
++  h.sync()
++  await tick(900)
++  const client = speak.mock.contexts[0] as VoiceLiveSession
++  const first = speak.mock.results[0].value as number
++  act(() => {
++    if (action === 'drop') client.dropQueuedSpeech([first])
++    else if (action === 'clear') client.dropQueuedSpeech()
++    else push({ type: 'session.delegation.created', delegation: { id: 'synthetic-new-owner', target: 'client', type: 'delegation' } })
++  })
++  await tick(9_000)
++  expect(appends().map(event => event.content)).toEqual(['Discarded synthetic notice.'])
++  h.turn(true, 'Fresh synthetic notice.')
++  h.sync()
++  await tick(1_400)
++  expect(appends().at(-1)?.content).toBe('Fresh synthetic notice.')
++})
++
++it('expires a waiting retry at the original deadline even when the floor stays busy', async () => {
++  const h = await call()
++  h.turn(true, 'Expired synthetic notice.')
++  h.sync()
++  await tick(900)
++  h.sync(true)
++  await tick(94_000)
++  expect(appends().map(event => event.content)).toEqual(['Expired synthetic notice.'])
++  h.turn(true, 'Fresh synthetic notice.')
++  h.sync()
++  await tick(1_200)
++  expect(appends().at(-1)?.content).toBe('Fresh synthetic notice.')
++})
++
++it('keeps a blocked floor ineligible for 90 seconds without taking a claim, then admits a fresh final', async () => {
++  const h = await call()
++  h.turn(true)
++  h.sync(true)
++  await tick(91_000)
++  expect(navigator.locks.request).not.toHaveBeenCalled()
++  h.sync()
++  await tick(2_000)
++  expect(appends()).toHaveLength(0)
++  h.turn(true)
++  h.sync()
++  await tick(2_000)
++  expect(appends()).toHaveLength(1)
++})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
 index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..3d4a64e6ba5dd1f5b17a890d604766e3437e8646 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
@@ -943,13 +1386,14 @@ index 0000000000000000000000000000000000000000..275decaee66a6a457729a9ede57efed7
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c2108ca7819
+index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad020d4d94
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,178 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
-+import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
++import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, type GptRetryDrop, watchDelegationReplies } from '@/lib/delegation-replies'
++import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
 +import { gatewayRouteState } from '@/store/gateway'
 +import { $gatewaySocketStates } from '@/store/gateway-socket-states'
 +
@@ -987,6 +1431,7 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +      return
 +    }
 +
++    trace('queue-active')
 +    const route = () => gatewayRouteState(connectionId, profile)
 +    let gateway: ReturnType<typeof route>['gateway'] = null
 +    let offState: (() => void) | undefined
@@ -1004,10 +1449,11 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +      )
 +    }
 +    const cancelPlayback = latest.current.cancel
-+    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean | 'pending'; call?: object; received: number }[] = []
++    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean | 'pending'; call?: object; received: number; hold?: 'queue-hold-owner' | 'queue-hold-floor' }[] = []
 +    const seen = new Set<string>()
 +    let timer: number | undefined
 +    let live = true
++    let socketEpoch = 0
 +
 +    const pump = () => {
 +      const entry = queue[0]
@@ -1017,43 +1463,73 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +        return
 +      }
 +      if (Date.now() - entry.received >= MAX_WAIT_MS || (liveEngine && entry.call !== latest.current.liveConnection?.())) {
++        trace(Date.now() - entry.received >= MAX_WAIT_MS ? 'queue-expired' : 'queue-provider-replaced')
 +        queue.shift()
 +        return
 +      }
-+      if (!live || !held() || entry.claim === 'pending' || !latest.current.ready() ||
-+          (liveEngine && Date.now() - entry.received < LIVE_QUIET_WAIT_MS)) {
++      if (!live || entry.claim === 'pending') return
++      const hold = !held() ? 'queue-hold-owner' : !latest.current.ready() ||
++        (liveEngine && Date.now() - entry.received < LIVE_QUIET_WAIT_MS) ? 'queue-hold-floor' : undefined
++      if (hold) {
++        if (entry.hold !== hold) trace(hold)
++        entry.hold = hold
 +        return
 +      }
++      entry.hold = undefined
 +      if (entry.claim === undefined) {
++        trace('claim-request')
 +        entry.claim = 'pending'
 +        void claimDelegationSpeech(entry.reply.turnId)
 +          .then(owned => {
 +            if (!live || queue[0] !== entry) {
++              trace('claim-stale')
 +              return
 +            }
++            trace(owned ? 'claim-owned' : 'claim-denied')
 +            entry.claim = owned
 +            pump()
 +          })
 +        return
 +      }
-+      if (!entry.claim || latest.current.play(entry.reply)) {
++      if (!entry.claim) {
 +        queue.shift()
++        return
 +      }
++      const epoch = socketEpoch
++      const claimedSocket = gateway
++      const received = entry.received
++      const retryGuard = (): GptRetryDrop | null => {
++        const current = latest.current
++        if (current.muted) return 'gpt-retry-drop-mute'
++        if (!live || !current.active || current.engine !== engine || current.scope?.connectionId !== connectionId ||
++            current.scope.profile !== profile || current.scope.sessionId !== sessionId || !current.ownerHeld()) {
++          return 'gpt-retry-drop-chat'
++        }
++        if (epoch !== socketEpoch || route().gateway !== claimedSocket) return 'gpt-retry-drop-socket'
++        return Date.now() - received >= MAX_WAIT_MS ? 'gpt-retry-drop-expired' : null
++      }
++      const reply = engine === 'gpt-live' ? { ...entry.reply, retryGuard } : entry.reply
++      if (latest.current.play(reply)) queue.shift()
 +    }
 +
 +    const watcher = watchDelegationReplies({ connectionId, profile, sessionId }, reply => {
 +      if (!held() || seen.has(reply.turnId)) {
++        trace(seen.has(reply.turnId) ? 'queue-duplicate' : 'queue-not-owner')
 +        return
 +      }
 +      const call = liveEngine ? latest.current.liveConnection?.() : undefined
 +      if (liveEngine && !call) {
++        trace('queue-no-provider')
 +        return
 +      }
 +      seen.add(reply.turnId)
 +      queue.push({ reply, call: call ?? undefined, received: Date.now() })
++      trace('queue-enqueued')
 +      timer ??= window.setInterval(pump, RETRY_MS)
 +    })
 +    const clear = () => {
++      socketEpoch++
++      if (queue.length) trace('queue-cleared')
 +      queue.length = 0
 +      watcher.reset()
 +      cancelPlayback?.()
@@ -1065,6 +1541,7 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +      if (next === gateway) {
 +        return
 +      }
++      trace('queue-socket-change')
 +      offState?.()
 +      if (gateway) {
 +        clear()
@@ -1074,6 +1551,7 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +      gateway = next
 +      offState = next?.onState(state => {
 +        if (state !== 'open' && gateway === next) {
++          trace('queue-socket-not-open')
 +          clear()
 +        }
 +      })
@@ -1081,6 +1559,7 @@ index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c21
 +    const offRoutes = $gatewaySocketStates.listen(bind)
 +    bind()
 +    return () => {
++      trace('queue-route-change')
 +      live = false
 +      offRoutes()
 +      offState?.()
@@ -1244,10 +1723,27 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
  }
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
-index 4bc3655feb2dedbf654819d537406ca8cd19d08f..bc2cc5b82d4a61204707d8e5331380652f2cf933 100644
+index 4bc3655feb2dedbf654819d537406ca8cd19d08f..730f51e494cbb15bfa98beec4038b8dded72d71b 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
-@@ -63,6 +63,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
+@@ -8,6 +8,16 @@ import { $notifications, clearNotifications } from '@/store/notifications'
+ 
+ import { delegationPrompt } from './live-voice-prompt'
+ import { useVoiceLiveConversation } from './use-voice-live-conversation'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++import { renderMessageStream, type GatewayFrame } from '@/app/session/hooks/use-message-stream/test-harness'
++import { noteGatewaySocketState } from '@/store/gateway-socket-states'
++
++const fixtureGateway = vi.hoisted(() => ({ socket: null as null | { onState: () => () => void } }))
++vi.mock('@/store/gateway', async importOriginal => {
++  const actual = await importOriginal<typeof import('@/store/gateway')>()
++  return { ...actual, gatewayRouteState: (...args: Parameters<typeof actual.gatewayRouteState>) =>
++    fixtureGateway.socket ? { ...actual.gatewayRouteState(...args), gateway: fixtureGateway.socket, open: true } : actual.gatewayRouteState(...args) }
++})
+ 
+ /** A reply as the chat hands it to the voice: its bubbles in order, joined on a blank line. */
+ interface VoiceReply {
+@@ -63,6 +73,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
    return {
      ...actual,
      VoiceLiveSession: class {
@@ -1256,7 +1752,7 @@ index 4bc3655feb2dedbf654819d537406ca8cd19d08f..bc2cc5b82d4a61204707d8e533138065
        activeDelegationId: null | string = null
        close = vi.fn()
        connected = true
-@@ -92,6 +94,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
+@@ -92,6 +104,8 @@ vi.mock('@/lib/voice-live', async importOriginal => {
  
  vi.mock('@/lib/gemini-live', () => ({
    GeminiLiveSession: class {
@@ -1265,10 +1761,139 @@ index 4bc3655feb2dedbf654819d537406ca8cd19d08f..bc2cc5b82d4a61204707d8e533138065
      activeDelegationId: null | string = null
      close = vi.fn()
      connected = true
-@@ -187,6 +191,50 @@ function resetToasts() {
+@@ -187,6 +201,179 @@ function resetToasts() {
    transport.context = []
  }
  
++describe('Continuous Gemini delegation timing', () => {
++  const scope = { connectionId: 'local', profile: 'default', sessionId: 'timing-fixture' }
++  const final = 'The check passed.'
++  const clock = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
++  beforeEach(() => {
++    vi.useFakeTimers()
++    document.documentElement.dataset.hermesDesktopHost = 'browser'
++    fixtureGateway.socket = { onState: () => () => {} }
++    window.localStorage.clear()
++    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn(async (_key, cb) => cb()) } })
++  })
++  afterEach(() => {
++    cleanup()
++    fixtureGateway.socket = null
++    delete document.documentElement.dataset.hermesDesktopHost
++    Reflect.deleteProperty(navigator, 'locks')
++    window.localStorage.clear()
++    vi.useRealTimers()
++  })
++
++  async function call() {
++    const stream = renderMessageStream(scope.sessionId)
++    let seq = 0
++    let generation = 0
++    const hook = renderHook(({ stalled, profile }) => {
++      const live = useVoiceLiveConversation({
++        busy: stalled || stream.state().busy, enabled: true, mode: 'gemini-live',
++        consumePendingResponse: vi.fn(), onSubmit: vi.fn(), pendingResponse: () => null, seedHistory: () => []
++      })
++      useDelegationReplyQueue({
++        active: true, engine: 'gemini-live', muted: live.muted, scope: { ...scope, profile }, ownerHeld: () => true,
++        liveConnection: live.delegationReplyConnection, ready: live.delegationReplyReady, play: live.playDelegationReply
++      })
++      return live
++    }, { initialProps: { stalled: false, profile: 'default' } })
++    await act(async () => { await hook.result.current.start() })
++    const handlers = transport.geminiHandlers.at(-1)!
++    const session = transport.sessions.at(-1)!
++    const sockets = transport.geminiHandlers.length
++    const sync = (stalled = false, profile = 'default') => hook.rerender({ stalled, profile })
++    function turn(delegation: boolean, between: GatewayFrame[] = []) {
++      const n = ++generation
++      const wire = `fixture-wire-${n}`
++      const admission = `fixture-admission-${n}`
++      const send = ([type, payload]: GatewayFrame) => stream.handleEvent({
++        type, payload, session_id: scope.sessionId, connectionId: scope.connectionId, profile: scope.profile,
++        authority_epoch: 1, execution_generation: n, admission_id: admission, replay_epoch: 'fixture-epoch', seq: ++seq
++      })
++      act(() => {
++        send(['message.start', { turn_id: wire, admission_id: admission, ...(delegation ? {
++          display_kind: 'async_delegation_complete', display_text: 'Fixture card', text: 'Fixture card'
++        } : { text: 'Ordinary fixture question' }) }])
++        for (const step of between) send(step)
++        send(['message.delta', { turn_id: wire, segment: 0, offset: 0, text: delegation ? final : 'Ordinary fixture answer.' }])
++        send(['message.complete', {
++          admission_id: admission, status: 'complete', text: delegation ? final : 'Ordinary fixture answer.',
++          persisted_turn: { complete: true, final_assistant_row_id: 100 + n }
++        }])
++      })
++      expect(stream.state().messages.some(m => m.rowId === 100 + n && !m.pending)).toBe(true)
++      return wire
++    }
++    return { handlers, session, sockets, sync, turn }
++  }
++
++  it.each([[10_000, 300_000, 480_000], [480_000, 300_000, 10_000]])(
++    'hands off identical committed finals after %d, %d and %d ms in one call', async (a, b, c) => {
++      const h = await call()
++      for (const [index, delay] of [a, b, c].entries()) {
++        h.turn(false) // same intervening gateway activity in each case
++        h.sync()
++        await clock(delay)
++        h.turn(true)
++        h.sync()
++        await clock(900)
++        expect(h.session.speak).toHaveBeenCalledTimes(index + 1)
++        expect(h.session.speak).toHaveBeenLastCalledWith(null, final)
++        act(() => h.handlers.onSpeakingChange?.(true))
++        act(() => h.handlers.onSpeakingChange?.(false))
++      }
++      expect(transport.geminiHandlers.length).toBe(h.sockets)
++    }
++  )
++
++  it('waits through ordinary speech, expires a stalled final, and admits the next fresh final', async () => {
++    const h = await call()
++    act(() => h.handlers.onSpeakingChange?.(true))
++    h.turn(true)
++    h.sync(true)
++    await clock(5_000)
++    expect(h.session.speak).not.toHaveBeenCalled()
++    act(() => h.handlers.onSpeakingChange?.(false))
++    h.sync()
++    await clock(2_000)
++    expect(h.session.speak).toHaveBeenCalledTimes(1)
++    h.turn(true)
++    h.sync(true)
++    await clock(92_000)
++    h.sync()
++    await clock(1_000)
++    expect(h.session.speak).toHaveBeenCalledTimes(1)
++    h.turn(true)
++    h.sync()
++    await clock(1_000)
++    expect(h.session.speak).toHaveBeenCalledTimes(2)
++  })
++
++  it('accepts a fresh completion after idle socket replacement without taking denied or foreign claims', async () => {
++    const h = await call()
++    await clock(480_000)
++    act(() => {
++      fixtureGateway.socket = { onState: () => () => {} }
++      noteGatewaySocketState()
++    })
++    h.sync(false, 'other-profile')
++    h.turn(true)
++    await clock(900)
++    expect(navigator.locks.request).not.toHaveBeenCalled()
++    h.sync()
++    window.localStorage.setItem('hermes.liveDelegationSpeechClaim:fixture-wire-2', '1')
++    h.turn(true)
++    await clock(900)
++    expect(h.session.speak).not.toHaveBeenCalled()
++    h.turn(true)
++    await clock(900)
++    expect(h.session.speak).toHaveBeenCalledExactlyOnceWith(null, final)
++  })
++})
++
 +describe('Async reply handoff', () => {
 +  afterEach(() => {
 +    cleanup()
@@ -1317,28 +1942,151 @@ index 4bc3655feb2dedbf654819d537406ca8cd19d08f..bc2cc5b82d4a61204707d8e533138065
    beforeEach(resetToasts)
    afterEach(cleanup)
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-index d33e00352e21b89d1861bfcf56e433bc78e43320..e8c78e2d90112bda6c1c4dfcaaf7d82cc988ca81 100644
+index d33e00352e21b89d1861bfcf56e433bc78e43320..10e89ea9e5418b8b828613281bce2638760a6d9d 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-@@ -1666,8 +1666,31 @@ export function useVoiceLiveConversation({
+@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
+ 
+ import type { OwnerScope } from '@/api/client'
+ import { useI18n } from '@/i18n'
++import type { DelegationSpeech } from '@/lib/delegation-replies'
+ import { sanitizeTextForSpeech } from '@/lib/speech-text'
+ import {
+   type LiveAuthFallback,
+@@ -42,6 +43,8 @@ import { LiveVoiceCaptions } from './live-voice-captions'
+ import { LiveVoiceCorrections, type PendingVoiceResponse } from './live-voice-corrections'
+ import { LiveFinishedNote } from './live-voice-finished-note'
+ import { LiveHandOffs } from './live-voice-handoffs'
++import { GptDelegationRetry } from './gpt-delegation-retry'
++import { voiceReplyTrace as trace, voiceReplyTraceEnabled } from '@/lib/voice-reply-trace'
+ import { answeredByVoice, delegationPrompt, delegationTurn, requestKey } from './live-voice-prompt'
+ import { micError } from './use-mic-recorder'
+ import type { ConversationStatus } from './use-voice-conversation'
+@@ -325,6 +328,7 @@ export function useVoiceLiveConversation({
+   // user speaks over it (then the voice answers them first, and the rest waits for quiet).
+   const resultFlowingRef = useRef(false)
+   const [handOffs] = useState(() => new LiveHandOffs()) // this request's hand-offs (live-voice-handoffs.ts)
++  const [gptRetry] = useState(() => new GptDelegationRetry())
+   // The card asked aloud and the user's spoken answer to it: one tracker per call (start), so a
+   // previous call's utterance numbers and pending answers never decide a newer call's words.
+   const askedCardRef = useRef<LiveAskedCard | null>(null)
+@@ -637,6 +641,7 @@ export function useVoiceLiveConversation({
+   }, [cancelWaiting, refreshStatus])
+ 
+   const end = useCallback(async () => {
++    gptRetry.drop('gpt-retry-drop-hangup')
+     startEpochRef.current += 1
+     cancelEpochRef.current += 1
+     startingRef.current = false
+@@ -660,7 +665,7 @@ export function useVoiceLiveConversation({
+     setMuted(false)
+     levelStore.set(0)
+     setStatus('idle')
+-  }, [finishedNote, ledger, levelStore, micFeed, setDelegation, spokenLines])
++  }, [finishedNote, gptRetry, ledger, levelStore, micFeed, setDelegation, spokenLines])
+ 
+   const start = useCallback(async () => {
+     if (sessionRef.current || startingRef.current) {
+@@ -969,6 +974,7 @@ export function useVoiceLiveConversation({
+           return
+         }
+ 
++        gptRetry.drop('gpt-retry-drop-call')
+         sessionRef.current = null
+         spokenLines.flush()
+         micFeed.reset()
+@@ -1228,15 +1234,22 @@ export function useVoiceLiveConversation({
+         levelStore.set(speaking ? 0.6 : 0)
+         refreshStatus()
+       }),
++      // GPT-Live can deliver late untagged output after a commentary reading times out.
++      onGptVoiceActivity: whileCurrent(() => gptRetry.heard()),
++      onGptUserActivity: whileCurrent(() => gptRetry.drop('gpt-retry-drop-user')),
++      onGptCommentaryRetired: whileCurrent((ids, reason) => gptRetry.retired(ids, reason)),
++      onGptCommentaryPoll: whileCurrent(() => { gptRetry.prune() }),
+       // Which hand-offs' readings the voice started (voice-live-commentary.ts).
+       onSpeechHeard: whileCurrent(ids => handOffs.heard(ids)),
+       // Hand-offs whose reading the voice never started get one retry each, when the floor is free.
+       // Still driving: their sentences are un-marked, so the reply hands them over again in order.
+       // Settled: they are said again as they were. A newer request (forgetUnsaid) drops them.
+       onSpeechUnheard: whileCurrent((ids, delegationId) => {
++        if (delegationId === null && gptRetry.abandoned(ids)) return
+         const retryable = handOffs.unheard(ids)
+ 
+         if (!retryable.length || !delegationId) {
++          if (!delegationId) trace('gpt-unheard-untracked')
+           return
+         }
+ 
+@@ -1261,6 +1274,7 @@ export function useVoiceLiveConversation({
+             handOffs.stopRetry()
+             handOffs.userSpoke = false
+             const content = waiting.map(record => record.content).join(' ')
++            trace('gpt-ordinary-retry')
+             handOffs.handed(session.speak(delegationId, content), content, waiting.flatMap(record => record.sentences))
+           }
+         }, 200)
+@@ -1321,6 +1335,7 @@ export function useVoiceLiveConversation({
+     end,
+     finishedNote,
+     forgetUnsaid,
++    gptRetry,
+     handOffs,
+     ledger,
+     levelStore,
+@@ -1616,11 +1631,12 @@ export function useVoiceLiveConversation({
+   const toggleMute = useCallback(() => {
+     setMuted(value => {
+       const next = !value
++      if (next) gptRetry.drop('gpt-retry-drop-mute')
+       sessionRef.current?.setMuted(next)
+ 
+       return next
+     })
+-  }, [])
++  }, [gptRetry])
+ 
+   /** No explicit turn boundary in full duplex; a nudge tells the voice to answer now. */
+   const stopTurn = useCallback(() => {
+@@ -1666,8 +1682,51 @@ export function useVoiceLiveConversation({
      [micFeed, spokenLines]
    )
  
 +  const delegationReplyConnection = () => enabledRef.current ? sessionRef.current?.replyConnection ?? null : null
-+  const delegationReplyReady = () => Boolean(
-+    !muted && delegationReplyConnection() && sessionRef.current?.replyFloorReady &&
-+    !busyRef.current && delegationRef.current === null && !startingRef.current &&
-+    floorRef.current.free(Date.now())
-+  )
-+  const playDelegationReply = ({ text }: { text: string }) => {
++  const lastTraceFloor = useRef<string | undefined>(undefined)
++  const delegationReplyReady = () => {
++    const reason = gptRetry.pending ? 'gpt-retry-floor-reserved' : muted ? 'live-floor-muted' : !delegationReplyConnection() ? 'live-floor-no-provider' :
++      !sessionRef.current?.replyFloorReady ? 'live-floor-provider-busy' : busyRef.current ? 'live-floor-chat-busy' :
++        delegationRef.current !== null ? 'live-floor-ordinary-active' : startingRef.current ? 'live-floor-starting' :
++          !floorRef.current.free(Date.now()) ? 'live-floor-not-quiet' : 'live-floor-ready'
++    if (voiceReplyTraceEnabled() && lastTraceFloor.current !== reason) {
++      lastTraceFloor.current = reason
++      trace(reason)
++    }
++    return reason === 'live-floor-ready'
++  }
++  const playDelegationReply = ({ text, retryGuard }: Pick<DelegationSpeech, 'text' | 'retryGuard'>) => {
 +    const session = sessionRef.current
 +    if (!session || !delegationReplyReady()) {
 +      return false
 +    }
 +    try {
-+      // Same handoff as a normal result, but not tracked by the ordinary retry ledger.
-+      session.speak(null, text)
++      // Same handoff as a normal result. The original queue's route and claim stay pinned.
++      const provider = session.replyConnection
++      trace('live-handoff')
++      const id = session.speak(null, text)
++      trace('live-handoff-returned')
++      if (modeRef.current === 'gpt-live' && retryGuard && typeof id === 'number' && provider) {
++        gptRetry.track(id, {
++          guard: () => retryGuard() ?? (!enabledRef.current || sessionRef.current !== session ||
++            session.replyConnection !== provider ? 'gpt-retry-drop-call' : null),
++          quiet: () => delegationRef.current === null && !busyRef.current && !startingRef.current &&
++            Boolean(session.replyFloorReady) && floorRef.current.free(Date.now()),
++          send: () => session.speak(null, text)
++        })
++      }
 +    } catch {
++      trace('live-handoff-threw')
 +      // A closing transport may have accepted part of the handoff. Do not try again.
 +    }
 +    return true
@@ -1354,10 +2102,10 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..e8c78e2d90112bda6c1c4dfcaaf7d82c
      micLevelStore: micFeed.level,
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa1b4d931a
+index 0000000000000000000000000000000000000000..d6147e8ff8dd9d7a6469a6e1fd414ab13d457cb8
 --- /dev/null
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,115 @@
 +import { act, cleanup } from '@testing-library/react'
 +import { afterEach, expect, it, vi } from 'vitest'
 +
@@ -1406,6 +2154,27 @@ index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa
 +  send(complete('a'))
 +  send(complete('a'))
 +  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'Final visible reply.', turnId: 'a' }))
++})
++
++it.each([false, true])('offers the committed final after a canonical tool turn (delta=%s)', hasDelta => {
++  const { send, offer } = setup()
++  const execution = { authority_epoch: 3, execution_generation: 9, replay_epoch: 'epoch', admission_id: 'fixture-admission' }
++  let seq = 0
++  const emit = (frame: GatewayFrame) => send(frame, { ...execution, seq: ++seq })
++  emit(start('tool-turn'))
++  emit(['tool.start', { name: 'terminal', tool_id: 'fixture-tool', args: {} }])
++  emit(['tool.complete', { name: 'terminal', tool_id: 'fixture-tool', result: 'fixture result' }])
++  expect(offer).not.toHaveBeenCalled()
++  if (hasDelta) {
++    emit(['message.delta', { turn_id: 'tool-turn', segment: 0, offset: 0, text: 'Final visible reply.' }])
++  }
++  const final: GatewayFrame = ['message.complete', {
++    admission_id: execution.admission_id, status: 'complete', text: 'Final visible reply.',
++    persisted_turn: { complete: true, final_assistant_row_id: 42 }
++  }]
++  emit(final)
++  emit(final)
++  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'Final visible reply.', turnId: 'tool-turn' }))
 +})
 +
 +it('emits two close completions even when their wording is the same', () => {
@@ -1541,18 +2310,19 @@ index 0000000000000000000000000000000000000000..a0512ef11422a1402b90e7755b700f7c
 +  expect(readers(12).pendingLiveAnswer()?.text).toBe('Repeated text.')
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
-index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34babd6d2426f 100644
+index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..d3ff41294d04c6818d845441951efa1fe44b7819 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
-@@ -13,6 +13,7 @@ import {
+@@ -13,6 +13,8 @@ import {
  } from '@/lib/chat-messages'
  import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
  import { playCompletionSound } from '@/lib/completion-sound'
 +import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
  import { parseErrorSurface } from '@/lib/error-surface'
  import { executionAdmission } from '@/lib/execution-authority'
  import { triggerHaptic } from '@/lib/haptics'
-@@ -21,6 +22,7 @@ import { clearSettledClarifyRequest } from '@/store/clarify'
+@@ -21,6 +23,7 @@ import { clearSettledClarifyRequest } from '@/store/clarify'
  import { setSessionCompacting } from '@/store/compaction'
  import { refreshBackgroundProcesses } from '@/store/composer-status'
  import { noteFreeTierTurnComplete } from '@/store/free-tier-sign-in'
@@ -1560,7 +2330,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
  import { notify } from '@/store/notifications'
  import { continueReplyPause, endContinuedReplyPause, markReplyPaused } from '@/store/paused-replies'
  import { flashPetActivity, markPetUnread, setPetActivity } from '@/store/pet'
-@@ -311,6 +313,17 @@ function appendPeerUserPrompt(
+@@ -311,6 +314,17 @@ function appendPeerUserPrompt(
    ]
  }
  
@@ -1578,7 +2348,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
  /** message.start: arm the session for a new turn, unless it re-sends the current one. */
  function handleMessageStart(ctx: GatewayEventContext): boolean {
    const { deps, payload, sessionId, isActiveEvent } = ctx
-@@ -367,7 +380,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+@@ -367,7 +381,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
      console.debug('[turn-accept-latency]', { sessionId, ms: Date.now() - seededAt })
    }
  
@@ -1587,7 +2357,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
      // If the user clicked Stop (cancelRun set interrupted=true), don't
      // let a stale message.start from a chained turn (goal follow-up,
      // completion drain) or an in-flight LLM response re-arm busy.
-@@ -418,6 +431,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+@@ -418,6 +432,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
        // frame (#119569) can no longer claim its heartbeat-settled bubble.
        heartbeatSettledStreamId: null,
        streamTurnId: turnId || null,
@@ -1595,11 +2365,14 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
        serverTurnStart: serverStartAdmissionId ? { admissionId: serverStartAdmissionId, at: ctx.occurredAt } : null,
        // Keep the submit-time seed (submit.ts seedOptimistic) — resetting
        // here would hide the submit→accept round trip from the timer.
-@@ -427,6 +441,11 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+@@ -427,6 +442,14 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
      }
    })
  
 +  const scope = delegationSpeechScope(ctx)
++  if (payload?.display_kind === 'async_delegation_complete') {
++    trace(!scope ? 'stream-start-unscoped' : started.interrupted ? 'stream-start-interrupted' : 'stream-delegation-start')
++  }
 +  if (scope && !started.interrupted) {
 +    noteDelegationSpeechEvent(scope, ctx.event, turnId)
 +  }
@@ -1607,7 +2380,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
    if (isActiveEvent) {
      // Belt-and-suspenders mirror of the ACTIVE session's per-session
      // clock (the load-bearing mirror is the view-sync flush in
-@@ -629,6 +648,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+@@ -629,6 +652,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
  
      // The view mirrors this runtime only while bound to it (settled-turns.ts).
      noteTurnSettled(sessionId, deps.activeSessionIdRef.current === sessionId)
@@ -1615,7 +2388,7 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
      completeAssistantMessage(
        sessionId,
        finalText,
-@@ -642,6 +662,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+@@ -642,6 +666,14 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
        typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
      )
  
@@ -1623,6 +2396,8 @@ index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34bab
 +    const turnId = typeof payload?.turn_id === 'string' ? payload.turn_id : before?.streamTurnId
 +    if (scope && turnId && turnId === before?.streamTurnId && !before.interrupted) {
 +      noteDelegationSpeechEvent(scope, event, turnId, deps.sessionStateByRuntimeIdRef.current.get(sessionId)?.messages)
++    } else if (before?.streamDelegationReplyTurnId) {
++      trace('stream-final-rejected')
 +    }
 +
      // The continuation a pause waited for has ended: sends held for it go now. Interrupted to be continued
@@ -1789,18 +2564,25 @@ index 1264a49061955047a1345895dfbe35f12f1a9bbb..e657619276c2d13989a473e20fbbabe9
    /** Every send a batched prompt row holds (`display_metadata.submission_ids`, `submissionId` among
 diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad5287b15b43
+index 0000000000000000000000000000000000000000..ec95d7cfaa9b5b24a7c004b2d43d6e43f9f175ef
 --- /dev/null
 +++ b/apps/desktop/src/lib/delegation-replies.ts
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,149 @@
 +import type { GatewayEvent } from '@hermes/shared'
 +
 +import { type ChatMessage, lastTextPartText } from '@/lib/chat-messages'
 +import { isBrowserHostedDesktop } from '@/lib/platform'
++import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
++
++export type GptRetryDrop =
++  | 'gpt-retry-drop-voice' | 'gpt-retry-drop-user' | 'gpt-retry-drop-mute' | 'gpt-retry-drop-hangup'
++  | 'gpt-retry-drop-chat' | 'gpt-retry-drop-socket' | 'gpt-retry-drop-call' | 'gpt-retry-drop-expired'
 +
 +export interface DelegationSpeech {
 +  id: string
 +  text: string
++  /** Retain the original claim, route and queue deadline when GPT-Live retries. */
++  retryGuard?: () => GptRetryDrop | null
 +}
 +
 +interface DelegationReply extends DelegationSpeech {
@@ -1830,6 +2612,7 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +      return (await claim(`speak:delegation:${turnId}`)) === true
 +    }
 +    if (!navigator.locks) {
++      trace('claim-no-locks')
 +      return false
 +    }
 +    // Keep the existing durable live claim key. A delayed delivery in a second
@@ -1837,12 +2620,14 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +    const key = `hermes.liveDelegationSpeechClaim:${turnId}`
 +    return await navigator.locks.request(key, () => {
 +      if (window.localStorage.getItem(key) !== null) {
++        trace('claim-existing')
 +        return false
 +      }
 +      window.localStorage.setItem(key, '1')
 +      return true
 +    })
 +  } catch {
++    trace('claim-error')
 +    return false
 +  }
 +}
@@ -1857,6 +2642,8 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +  const receive = (event: GatewayEvent, turnId: string, messages?: ChatMessage[]) => {
 +    if (event.type === 'message.start') {
 +      const kind = (event.payload as { display_kind?: string } | undefined)?.display_kind
++      if (turn) trace('watch-start-replaced')
++      if (kind === 'async_delegation_complete') trace(event.replayed ? 'watch-replayed-start' : 'watch-start')
 +      turn = !event.replayed && turnId && kind === 'async_delegation_complete' ? { id: turnId, start: event } : null
 +      return
 +    }
@@ -1870,12 +2657,14 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +      event.execution_generation !== turn.start.execution_generation ||
 +      (event.seq !== undefined && turn.start.seq !== undefined && event.seq <= turn.start.seq)
 +    ) {
++      trace(turn ? 'watch-stamp-mismatch' : 'watch-no-start')
 +      return
 +    }
 +    turn = null
 +    const payload = event.payload as { status?: string; text?: unknown; rendered?: unknown } | undefined
 +    const final = payload?.text || payload?.rendered
 +    if (event.replayed || payload?.status !== 'complete' || typeof final !== 'string' || !final.trim() || !messages) {
++      trace('watch-terminal-rejected')
 +      return
 +    }
 +
@@ -1889,11 +2678,15 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +      reply.error ||
 +      reply.interrupted
 +    ) {
++      trace('watch-no-committed-row')
 +      return
 +    }
 +    const text = lastTextPartText(reply).trim()
 +    if (text) {
++      trace('watch-offer')
 +      offer({ id: reply.id, text, turnId })
++    } else {
++      trace('watch-empty-row')
 +    }
 +  }
 +  const watchers = listeners.get(key) ?? new Set<typeof receive>()
@@ -1920,16 +2713,50 @@ index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad52
 +  turnId: string,
 +  messages?: ChatMessage[]
 +) {
-+  listeners.get(routeKey(scope))?.forEach(receive => receive(event, turnId, messages))
++  const route = listeners.get(routeKey(scope))
++  if (!route) trace('route-no-watcher')
++  route?.forEach(receive => receive(event, turnId, messages))
 +}
 diff --git a/apps/desktop/src/lib/gemini-live.test.ts b/apps/desktop/src/lib/gemini-live.test.ts
-index 9fb077b036b39033e4b2d4f186234571cc46eb2f..c6c5381d6c161804505c371ecc36affce79b3fdd 100644
+index 9fb077b036b39033e4b2d4f186234571cc46eb2f..1bfa69822058ba885aea673746f18f3e802b268e 100644
 --- a/apps/desktop/src/lib/gemini-live.test.ts
 +++ b/apps/desktop/src/lib/gemini-live.test.ts
-@@ -306,6 +306,30 @@ describe('GeminiLiveSession', () => {
+@@ -5,6 +5,7 @@ import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
+ 
+ import { GeminiLiveSession } from './gemini-live'
+ import { GeminiCaptionFilter } from './gemini-live-captions'
++import { installVoiceReplyTrace } from './voice-reply-trace'
+ import { float32ToPcm16, resampleLinear } from './live-pcm'
+ import type { VoiceLiveHandlers } from './voice-live'
+ 
+@@ -306,6 +307,54 @@ describe('GeminiLiveSession', () => {
      session.close()
    })
  
++  it('traces Gemini send, both watchdogs and provider audio/end without frame content', async () => {
++    vi.useFakeTimers()
++    history.replaceState(null, '', '/?voiceTrace=1')
++    installVoiceReplyTrace()
++    const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
++    panel.open = true
++    const { session, ws } = await startLiveSession()
++    try {
++      session.speak(null, 'Synthetic answer not for diagnostics')
++      await vi.advanceTimersByTimeAsync(4_500)
++      ws.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AAAAAA==' } }] } } })
++      await vi.advanceTimersByTimeAsync(7_000)
++      ws.receive({ serverContent: { turnComplete: true } })
++      const out = panel.querySelector('pre')!.textContent!
++      expect(out).toMatch(/gemini-send[\s\S]*gemini-start-watchdog[\s\S]*gemini-first-audio-frame[\s\S]*gemini-end-watchdog[\s\S]*gemini-turn-complete/)
++      expect(out).not.toMatch(/Synthetic answer|AAAAAA|tok-/)
++    } finally {
++      session.close()
++      Array.from(panel.querySelectorAll('button')).at(-1)?.click()
++      history.replaceState(null, '', '/')
++      vi.useRealTimers()
++    }
++  })
++
 +  it.each(['ordinary-1', null])('holds a later ordinary result for %s during a stall and sends it on recovery', async firstId => {
 +    vi.useFakeTimers()
 +    const { session, ws } = await startLiveSession()
@@ -1957,7 +2784,7 @@ index 9fb077b036b39033e4b2d4f186234571cc46eb2f..c6c5381d6c161804505c371ecc36affc
    // sign2-05: Hermes' Paris answer finished as the user said "swap Paris for Rome"; it waited behind
    // Gemini's steer turn, the steer replaced the request, and the stale answer was still read (with
    // an invented "I've updated it to Rome").
-@@ -971,4 +995,4 @@ describe('Gemini Live audio helpers', () => {
+@@ -971,4 +1020,4 @@ describe('Gemini Live audio helpers', () => {
  
      expect(Array.from(pcm)).toEqual([-32768, -32768, 0, 32767, 32767])
    })
@@ -1965,10 +2792,27 @@ index 9fb077b036b39033e4b2d4f186234571cc46eb2f..c6c5381d6c161804505c371ecc36affc
 +})
 \ No newline at end of file
 diff --git a/apps/desktop/src/lib/gemini-live.ts b/apps/desktop/src/lib/gemini-live.ts
-index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..5b2ab27587558124a6f8d3236e8dbbdd83493754 100644
+index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..aad2335a5d254aead5093f990e1118d53df87270 100644
 --- a/apps/desktop/src/lib/gemini-live.ts
 +++ b/apps/desktop/src/lib/gemini-live.ts
-@@ -273,6 +273,20 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+@@ -1,6 +1,7 @@
+ import type { OwnerScope } from '@/api/client'
+ 
+ import { GeminiCaptionFilter } from './gemini-live-captions'
++import { voiceReplyTrace as trace, voiceReplyTraceEnabled } from './voice-reply-trace'
+ import { base64FromBytes, bytesFromBase64, float32ToPcm16, resampleLinear } from './live-pcm'
+ import {
+   chunkForCommentary,
+@@ -257,6 +258,8 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+   private relayedAt = 0
+   /** A spoken notice went out and its model turn has not started yet. */
+   private noticeReplyPending = false
++  private traceNotice = 0
++  private traceAudio = false
+   /** Output transcription cleaned of leaked tool-call text (gemini-live-captions). */
+   private readonly captions = new GeminiCaptionFilter()
+   private readonly cancelledCalls = new Set<string>()
+@@ -273,6 +276,20 @@ export class GeminiLiveSession implements VoiceLiveTransport {
      return this.phase === 'live' && this.ws?.readyState === WebSocket.OPEN
    }
  
@@ -1989,6 +2833,103 @@ index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..5b2ab27587558124a6f8d3236e8dbbdd
    /** Recent conversation, oldest first (see `transcriptWindow`). */
    contextWindow(): LiveTranscriptFragment[] {
      return transcriptWindow(this.transcript)
+@@ -832,6 +849,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     this.receivedModelAudio = true
+ 
+     if (!ctx || !this.outGain) {
++      if (!this.modelSpeaking) trace('gemini-no-audio-context')
+       if (!this.modelSpeaking) {
+         this.modelSpeaking = true
+         this.handlers.onSpeakingChange?.(true)
+@@ -864,6 +882,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     node.connect(this.outGain)
+     const startAt = Math.max(ctx.currentTime + 0.04, this.playHead)
+     node.start(startAt)
++    if (!this.playing.size) trace('gemini-audio-scheduled')
+     this.playHead = startAt + buffer.duration
+     this.playing.add(node)
+     this.spans = this.spans.filter(([, end]) => end > ctx.currentTime)
+@@ -873,6 +892,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+       this.playing.delete(node)
+ 
+       if (this.playing.size === 0) {
++        trace('gemini-audio-ended')
+         this.relayPlaying = false
+ 
+         if (this.modelSpeaking) {
+@@ -1076,6 +1096,9 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+ 
+   private handleServerContent(content: NonNullable<GeminiServerFrame['serverContent']>): void {
+     if (content.interrupted) {
++      trace('gemini-interrupted')
++      this.traceNotice++
++      this.traceAudio = false
+       this.flushPlayback()
+       this.turnOpen = false
+       this.relaying = false
+@@ -1104,6 +1127,11 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     }
+ 
+     if (content.modelTurn?.parts) {
++      if (!this.turnOpen) trace('gemini-model-turn')
++      if (audio.length && !this.traceAudio && voiceReplyTraceEnabled()) {
++        trace('gemini-first-audio-frame')
++        this.traceAudio = true
++      }
+       this.turnOpen = true
+       this.setUserSpeaking(false)
+       audio.forEach(part => this.playPcm(part.inlineData?.data ?? ''))
+@@ -1117,6 +1145,9 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     }
+ 
+     if (content.turnComplete) {
++      trace('gemini-turn-complete')
++      this.traceNotice++
++      this.traceAudio = false
+       this.relayPlaying = this.relaying && this.playing.size > 0
+       this.completeModelTurn()
+       this.relaying = false
+@@ -1213,6 +1244,9 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+       return
+     }
+ 
++    trace('gemini-reconnect')
++    this.traceNotice++
++    this.traceAudio = false
+     this.reconnecting = true
+     this.phase = 'reconnecting'
+     this.turnOpen = false
+@@ -1242,6 +1276,9 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+       return
+     }
+ 
++    trace('gemini-reconnect')
++    this.traceNotice++
++    this.traceAudio = false
+     this.reconnecting = true
+     this.phase = 'reconnecting'
+     this.clearGoAway()
+@@ -1365,7 +1402,19 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+       this.relaying = notices.some(entry => entry.relayed)
+       this.relayedAt = now
+       this.noticeReplyPending = true
+-      this.send({ realtimeInput: { text } })
++      const sent = this.send({ realtimeInput: { text } })
++      trace(sent ? 'gemini-send' : 'gemini-send-unavailable')
++      if (sent && voiceReplyTraceEnabled()) {
++        const attempt = ++this.traceNotice
++        const ws = this.ws
++        const current = () => this.traceNotice === attempt && !this.closing && this.ws === ws && this.connected
++        globalThis.setTimeout(() => {
++          if (current() && this.noticeReplyPending) trace('gemini-start-watchdog')
++        }, NOTICE_REPLY_START_MAX_MS)
++        globalThis.setTimeout(() => {
++          if (current() && this.turnOpen) trace('gemini-end-watchdog')
++        }, 10_000)
++      }
+     }
+   }
+ 
 diff --git a/apps/desktop/src/lib/realtime-socket-turns.test.ts b/apps/desktop/src/lib/realtime-socket-turns.test.ts
 index a96869b2232c70b8b0fc9c9453284e490d9abd68..31716d6c33d856be7e2875b121db8e1f1089a393 100644
 --- a/apps/desktop/src/lib/realtime-socket-turns.test.ts
@@ -2020,11 +2961,35 @@ index a96869b2232c70b8b0fc9c9453284e490d9abd68..31716d6c33d856be7e2875b121db8e1f
 +})
 \ No newline at end of file
 diff --git a/apps/desktop/src/lib/voice-live-commentary.ts b/apps/desktop/src/lib/voice-live-commentary.ts
-index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f440289a90386 100644
+index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..e454393dcf4d231452bf877e2bd00a4f1c41f26c 100644
 --- a/apps/desktop/src/lib/voice-live-commentary.ts
 +++ b/apps/desktop/src/lib/voice-live-commentary.ts
-@@ -48,6 +48,10 @@ export class LiveCommentaryQueue {
-     private readonly onStarted?: (ids: number[]) => void
+@@ -9,6 +9,8 @@
+  * lifecycle events for this, so the voice's own output (its transcript and audio) is the signal.
+  */
+ 
++import { voiceReplyTrace as trace } from './voice-reply-trace'
++
+ /** Quiet after the voice's last output before its reading counts as over. */
+ export const COMMENTARY_QUIET_MS = 700
+ /** A reading the voice never started (dropped, or cut by the user before it began) stops
+@@ -31,6 +33,8 @@ interface Reading {
+   since: number
+ }
+ 
++export type CommentaryRetired = 'replaced' | 'dropped' | 'cleared' | 'disposed' | 'superseded'
++
+ export class LiveCommentaryQueue {
+   private readonly queue: Queued[] = []
+   /** The reading in flight. */
+@@ -45,9 +49,15 @@ export class LiveCommentaryQueue {
+     /** A reading the voice never started: its hand-offs timed out unheard. */
+     private readonly onAbandoned?: (ids: number[], delegationId: null | string, content: string) => void,
+     /** The voice started a reading: its hand-offs are heard (what is queued behind it is not). */
+-    private readonly onStarted?: (ids: number[]) => void
++    private readonly onStarted?: (ids: number[]) => void,
++    private readonly onRetired?: (ids: number[], reason: CommentaryRetired) => void,
++    private readonly onPoll?: () => void
    ) {}
  
 +  get idle(): boolean {
@@ -2034,6 +2999,96 @@ index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f4402
    /** Hand `content` to the voice now, or once it has finished the reading it is voicing. Returns
     *  the hand-off's id, which `onStarted` / `onAbandoned` report it by. */
    say(delegationId: null | string, content: string): number {
+@@ -70,6 +80,7 @@ export class LiveCommentaryQueue {
+ 
+     if (this.reading && !this.reading.heard) {
+       this.reading.heard = true
++      trace('gpt-reading-heard')
+       this.onStarted?.(this.reading.ids)
+     }
+   }
+@@ -77,22 +88,31 @@ export class LiveCommentaryQueue {
+   /** A newer delegation took over: what is queued for any other one is never said. */
+   keepOnly(delegationId: string): void {
+     this.queue.splice(0, this.queue.length, ...this.queue.filter(item => item.delegationId === delegationId))
++    // The newer request owns the conversation; this also retires a background retry
++    // waiting between its first and second append. Do not cancel ordinary wire audio.
++    this.onRetired?.([], 'superseded')
+   }
+ 
+   /** These hand-offs are not said (a stopped reply's): what is queued for any other stays. */
+   drop(ids: readonly number[]): void {
+     this.queue.splice(0, this.queue.length, ...this.queue.filter(item => !ids.includes(item.id)))
++    this.onRetired?.([...ids], 'dropped')
+   }
+ 
+   /** The request changed: discard the rest of the old reading. */
+   clear(): void {
+     this.queue.length = 0
++    this.onRetired?.([], 'cleared')
+   }
+ 
+   dispose(): void {
+     this.queue.length = 0
+     this.reading = null
++    this.stopPolling()
++    this.onRetired?.([], 'disposed')
++  }
+ 
++  private stopPolling(): void {
+     if (this.timer !== null) {
+       clearInterval(this.timer)
+       this.timer = null
+@@ -101,13 +121,22 @@ export class LiveCommentaryQueue {
+ 
+   /** Send now: content sent before the voice starts the reading in flight joins it. */
+   private start(delegationId: null | string, content: string, ids: number[]): void {
+-    this.send(delegationId, content)
++    try {
++      this.send(delegationId, content)
++    } catch (error) {
++      this.onRetired?.(ids, 'dropped')
++      throw error
++    }
+ 
+     if (this.reading && this.reading.delegationId === delegationId) {
+       this.reading.content = `${this.reading.content} ${content}`
+       this.reading.ids.push(...ids)
+     } else {
++      const prior = this.reading
+       this.reading = { content, delegationId, heard: false, ids, since: Date.now() }
++      // The previous null-ID reading will never reach poll()'s abandonment branch.
++      // Leave replacement semantics for ordinary provider delegations untouched.
++      if (prior && prior.delegationId === null && !prior.heard) this.onRetired?.(prior.ids, 'replaced')
+     }
+ 
+     this.arm()
+@@ -118,6 +147,7 @@ export class LiveCommentaryQueue {
+   }
+ 
+   private poll(): void {
++    this.onPoll?.()
+     const now = Date.now()
+     const reading = this.reading
+ 
+@@ -132,14 +162,15 @@ export class LiveCommentaryQueue {
+     this.reading = null
+ 
+     if (reading && !reading.heard) {
++      trace('gpt-reading-abandoned')
+       this.onAbandoned?.(reading.ids, reading.delegationId, reading.content)
+     }
+ 
+     const next = this.queue[0]
+ 
+     if (!next) {
+-      this.dispose()
+-
++      // Normal idle is not cancellation: an abandoned hand-off may still be waiting to retry.
++      this.stopPolling()
+       return
+     }
+ 
 diff --git a/apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts b/apps/desktop/src/lib/voice-live.ordinary-handoff.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..27781a22b076d33f0e6d626b53639bd146df37f1
@@ -2202,10 +3257,23 @@ index 0000000000000000000000000000000000000000..27781a22b076d33f0e6d626b53639bd1
 +})
 \ No newline at end of file
 diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
-index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..b4b14528b4c8eb9044e12db2a3c710935fd1df9e 100644
+index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..509bbb9431c6f0be9c5ca71059c5efa90a012920 100644
 --- a/apps/desktop/src/lib/voice-live.ts
 +++ b/apps/desktop/src/lib/voice-live.ts
-@@ -207,6 +207,9 @@ export interface VoiceLiveDelegationOptions {
+@@ -9,10 +9,11 @@ import {
+   resolveOwnerNow
+ } from '@/api/client'
+ import { hermesApi } from '@/hermes'
+-import { LiveCommentaryQueue } from '@/lib/voice-live-commentary'
++import { LiveCommentaryQueue, type CommentaryRetired } from '@/lib/voice-live-commentary'
+ import { LiveUtteranceHold } from '@/lib/voice-live-utterance-hold'
+ import { decodeServerEvent, encodeClientEvent, type LiveWireProtocol, parseWireProtocol } from '@/lib/voice-live-wire'
+ import { openTalkOverTap, TalkOverHold, type TalkOverTap } from '@/lib/voice-talk-over'
++import { voiceReplyTrace as traceVoiceReply, voiceReplyTraceEnabled } from '@/lib/voice-reply-trace'
+ 
+ /**
+  * GPT-Live voice chat: the full-duplex voice frontend that DELEGATES to Hermes.
+@@ -207,6 +208,9 @@ export interface VoiceLiveDelegationOptions {
  
  export interface VoiceLiveTransport {
    readonly connected: boolean
@@ -2215,7 +3283,38 @@ index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..b4b14528b4c8eb9044e12db2a3c71093
    sessionId: null | string
    activeDelegationId: null | string
    start(history: LiveHistoryMessage[]): Promise<void>
-@@ -643,6 +646,14 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+@@ -263,6 +267,11 @@ export interface VoiceLiveHandlers {
+   onSpeechUnheard?: (ids: number[], delegationId: null | string, content: string) => void
+   /** The voice started reading the hand-offs `ids` (what `speak` returned for them). */
+   onSpeechHeard?: (ids: number[]) => void
++  /** GPT-Live retry guards: observed output can arrive with no reading ID; local mic can lead captions. */
++  onGptVoiceActivity?: () => void
++  onGptUserActivity?: () => void
++  onGptCommentaryRetired?: (ids: number[], reason: CommentaryRetired) => void
++  onGptCommentaryPoll?: () => void
+ }
+ 
+ const CLOSE_TIMEOUT_MS = 15_000
+@@ -598,6 +607,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+   /** How far the call's clock runs behind wall time, from the least-delayed event seen so far. */
+   private clockLagMs: null | number = null
+   /** Results wait here while the voice is still voicing the previous one (voice-live-commentary.ts). */
++  private traceFloor: string | undefined
+   private readonly commentary = new LiveCommentaryQueue(
+     (delegationId, content) => {
+       this.relaying = true
+@@ -610,7 +620,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+     },
+     ids => {
+       this.handlers.onSpeechHeard?.(ids)
+-    }
++    },
++    (ids, reason) => this.handlers.onGptCommentaryRetired?.(ids, reason),
++    () => this.handlers.onGptCommentaryPoll?.()
+   )
+   sessionId: null | string = null
+   /** A call on Nous credits: the gateway session the backend ends at hang-up (`release_id` in the
+@@ -643,6 +655,22 @@ export class VoiceLiveSession implements VoiceLiveTransport {
      return this.started && this.events?.readyState === 'open'
    }
  
@@ -2224,9 +3323,261 @@ index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..b4b14528b4c8eb9044e12db2a3c71093
 +  }
 +
 +  get replyFloorReady(): boolean {
-+    return this.commentary.idle && !this.utterances.pending
++    const ready = this.commentary.idle && !this.utterances.pending
++    if (voiceReplyTraceEnabled()) {
++      const mark = !this.commentary.idle ? 'gpt-floor-reading' : this.utterances.pending ? 'gpt-floor-utterance' : 'gpt-floor-ready'
++      if (mark !== this.traceFloor) {
++        this.traceFloor = mark
++        traceVoiceReply(mark)
++      }
++    }
++    return ready
 +  }
 +
    private nextEventId(prefix: string): string {
      this.eventCounter += 1
  
+@@ -712,6 +740,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+     this.handlers.onMicStream?.(microphone)
+     const tapIO = {
+       muted: () => this.micMuted,
++      onTalk: () => {
++        if (!this.hangingUp && !this.finalized) this.handlers.onGptUserActivity?.()
++      },
+       onTalkOver: () => {
+         if (!this.hangingUp && !this.finalized) {
+           this.talkOver.heard()
+@@ -838,6 +869,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+         quietFrames = loud ? 0 : quietFrames + 1
+ 
+         if (loud) {
++          this.handlers.onGptVoiceActivity?.()
+           this.commentary.voiceHeard()
+         }
+         const speaking = loud || quietFrames < 4
+@@ -874,6 +906,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+ 
+     switch (event.type) {
+       case 'session.started':
++        traceVoiceReply('gpt-session-started')
+         this.handleStarted(event.session?.id)
+ 
+         return
+@@ -895,7 +928,14 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+         return
+       }
+ 
++      case 'session.paused':
++        traceVoiceReply('gpt-session-paused')
++        return
++      case 'session.commentary.appended':
++        traceVoiceReply('gpt-provider-ack')
++        return
+       case 'error': {
++        traceVoiceReply('gpt-provider-error')
+         const code = event.error?.code ?? ''
+ 
+         // Late appends after our own close are expected noise.
+@@ -909,6 +949,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+       }
+ 
+       case 'session.closed':
++        traceVoiceReply('gpt-session-closed')
+         this.finish(event.reason ?? 'closed', event.usage?.seconds ?? null)
+ 
+         return
+@@ -944,10 +985,12 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+     }
+ 
+     if (fragment.speaker === 'user' && said) {
++      this.handlers.onGptUserActivity?.()
+       this.talkOver.confirm()
+     }
+ 
+     if (fragment.speaker === 'assistant' && said) {
++      this.handlers.onGptVoiceActivity?.()
+       this.commentary.voiceHeard()
+     }
+ 
+@@ -1035,12 +1078,18 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+ 
+   private appendCommentary(delegationId: null | string, content: string): void {
+     for (const chunk of chunkForCommentary(content)) {
+-      this.send({
+-        content: chunk,
+-        delegation_id: this.utterances.wireId(delegationId),
+-        event_id: this.nextEventId('say'),
+-        type: 'session.commentary.append'
+-      })
++      try {
++        const sent = this.send({
++          content: chunk,
++          delegation_id: this.utterances.wireId(delegationId),
++          event_id: this.nextEventId('say'),
++          type: 'session.commentary.append'
++        })
++        traceVoiceReply(sent ? 'gpt-append-sent' : 'gpt-append-not-sent')
++      } catch (error) {
++        traceVoiceReply('gpt-append-threw')
++        throw error
++      }
+     }
+   }
+ 
+diff --git a/apps/desktop/src/lib/voice-reply-trace.test.ts b/apps/desktop/src/lib/voice-reply-trace.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a5932c865881c0c4e681ddcb0702402348fc7bb
+--- /dev/null
++++ b/apps/desktop/src/lib/voice-reply-trace.test.ts
+@@ -0,0 +1,36 @@
++// @vitest-environment jsdom
++import { afterEach, expect, it, vi } from 'vitest'
++import { installVoiceReplyTrace, voiceReplyTrace } from './voice-reply-trace'
++
++afterEach(() => {
++  history.replaceState(null, '', '/')
++  vi.unstubAllGlobals()
++})
++
++it('records nothing before opt-in and exposes a bounded metadata-only trace without the console', () => {
++  installVoiceReplyTrace()
++  voiceReplyTrace('queue-enqueued')
++  expect(document.querySelector('[aria-label="Local voice trace"]')).toBeNull()
++
++  history.replaceState(null, '', '/?voiceTrace=1#/chat')
++  const copy = vi.fn(async () => {})
++  vi.stubGlobal('navigator', { clipboard: { writeText: copy } })
++  installVoiceReplyTrace()
++  const panel = document.querySelector('[aria-label="Local voice trace"]')!
++  panel.setAttribute('open', '')
++  expect(panel.querySelector('pre')?.textContent).not.toContain('queue-enqueued')
++  for (let i = 0; i < 300; i++) voiceReplyTrace('queue-enqueued')
++  voiceReplyTrace('private fixture text and raw ID' as 'queue-enqueued')
++  voiceReplyTrace('gemini-turn-complete')
++  const output = panel.querySelector('pre')!.textContent!
++  expect(output.split('\n')).toHaveLength(256)
++  expect(output).toMatch(/^[\d ]+ queue-enqueued/m)
++  expect(output).toContain('gemini-turn-complete')
++  expect(output).not.toContain('private fixture')
++  panel.querySelector('button')!.click()
++  expect(copy).toHaveBeenCalledExactlyOnceWith(output)
++  ;[...panel.querySelectorAll('button')].find(button => button.textContent === 'Stop and clear')!.click()
++  voiceReplyTrace('queue-expired')
++  expect(panel.isConnected).toBe(false)
++  expect(panel.querySelector('pre')?.textContent).toBe('')
++})
+diff --git a/apps/desktop/src/lib/voice-reply-trace.ts b/apps/desktop/src/lib/voice-reply-trace.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8586c2e7f87857e71c59258abe12e367e04f985b
+--- /dev/null
++++ b/apps/desktop/src/lib/voice-reply-trace.ts
+@@ -0,0 +1,68 @@
++// Opt-in staging diagnostic: tab memory only. Never accept payloads, IDs or arbitrary metadata.
++const marks = new Set([
++  'stream-delegation-start', 'stream-start-unscoped', 'stream-start-interrupted', 'stream-final-rejected',
++  'route-no-watcher', 'watch-start', 'watch-replayed-start', 'watch-start-replaced', 'watch-no-start',
++  'watch-stamp-mismatch', 'watch-terminal-rejected', 'watch-no-committed-row', 'watch-empty-row', 'watch-offer',
++  'queue-active', 'queue-route-change', 'queue-socket-change', 'queue-socket-not-open', 'queue-cleared',
++  'queue-not-owner', 'queue-duplicate', 'queue-no-provider', 'queue-enqueued', 'queue-expired',
++  'queue-provider-replaced', 'queue-hold-owner', 'queue-hold-floor', 'queue-play-deferred',
++  'claim-request', 'claim-owned', 'claim-denied', 'claim-no-locks', 'claim-existing', 'claim-error', 'claim-stale',
++  'live-floor-muted', 'live-floor-no-provider', 'live-floor-provider-busy', 'live-floor-chat-busy',
++  'live-floor-ordinary-active', 'live-floor-starting', 'live-floor-not-quiet', 'live-floor-ready',
++  'live-handoff', 'live-handoff-returned', 'live-handoff-threw', 'gemini-send', 'gemini-send-unavailable',
++  'gemini-model-turn', 'gemini-first-audio-frame', 'gemini-audio-scheduled', 'gemini-audio-ended',
++  'gemini-no-audio-context', 'gemini-turn-complete', 'gemini-interrupted', 'gemini-reconnect',
++  'gemini-start-watchdog', 'gemini-end-watchdog',
++  'gpt-session-started', 'gpt-session-paused', 'gpt-session-closed', 'gpt-floor-reading', 'gpt-floor-utterance', 'gpt-floor-ready',
++  'gpt-append-sent', 'gpt-append-not-sent', 'gpt-append-threw', 'gpt-provider-ack', 'gpt-provider-error',
++  'gpt-reading-heard', 'gpt-reading-abandoned', 'gpt-unheard-untracked', 'gpt-ordinary-retry',
++  'gpt-retry-queued', 'gpt-retry-sent', 'gpt-retry-unheard', 'gpt-retry-drop-voice', 'gpt-retry-drop-user',
++  'gpt-retry-drop-mute', 'gpt-retry-drop-hangup', 'gpt-retry-drop-chat', 'gpt-retry-drop-socket',
++  'gpt-retry-drop-call', 'gpt-retry-drop-expired', 'gpt-retry-drop-commentary', 'gpt-retry-floor-reserved'
++] as const)
++type Mark = typeof marks extends Set<infer T> ? T : never
++const limit = 256
++let active: { at: number; lines: string[]; view: HTMLPreElement; panel: HTMLDetailsElement } | null = null
++
++export const voiceReplyTraceEnabled = () => active !== null
++
++export function voiceReplyTrace(mark: Mark): void {
++  const trace = active
++  if (!trace || !marks.has(mark)) return
++  if (trace.lines.length === limit) trace.lines.shift()
++  trace.lines.push(`${String(Math.round(performance.now() - trace.at)).padStart(7)} ${mark}`)
++  if (trace.panel.open) trace.view.textContent = trace.lines.join('\n')
++}
++
++export function installVoiceReplyTrace(): void {
++  if (active || !document.body || new URLSearchParams(location.search).get('voiceTrace') !== '1') return
++  const panel = document.createElement('details')
++  panel.setAttribute('aria-label', 'Local voice trace')
++  panel.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#171717;color:white;padding:8px;border:1px solid #777;border-radius:8px;font:14px system-ui;max-width:calc(100vw - 24px)'
++  const summary = document.createElement('summary')
++  summary.textContent = 'Local voice trace'
++  const copy = document.createElement('button')
++  copy.textContent = 'Copy trace'
++  const stop = document.createElement('button')
++  stop.textContent = 'Stop and clear'
++  const view = document.createElement('pre')
++  view.style.cssText = 'height:240px;width:min(440px,80vw);overflow:auto;white-space:pre-wrap;user-select:text'
++  const trace = { at: performance.now(), lines: [] as string[], view, panel }
++  panel.ontoggle = () => { if (panel.open) view.textContent = trace.lines.join('\n') }
++  copy.onclick = () => {
++    const text = trace.lines.join('\n')
++    void (navigator.clipboard?.writeText(text) ?? Promise.reject()).then(
++      () => { copy.textContent = 'Copied' },
++      () => { copy.textContent = 'Select and copy below'; view.textContent = text }
++    )
++  }
++  stop.onclick = () => {
++    active = null
++    trace.lines.length = 0
++    view.textContent = ''
++    panel.remove()
++  }
++  panel.append(summary, copy, stop, view)
++  document.body.append(panel)
++  active = trace
++}
+diff --git a/apps/desktop/src/lib/voice-talk-over.ts b/apps/desktop/src/lib/voice-talk-over.ts
+index 7ad37ecea137db0564e229e2df15c70ce13a328f..ef744eacdb191b16f348477247827e7622620cb6 100644
+--- a/apps/desktop/src/lib/voice-talk-over.ts
++++ b/apps/desktop/src/lib/voice-talk-over.ts
+@@ -197,6 +197,8 @@ export interface TalkOverTapIO {
+   voiceAudible: () => boolean
+   /** ~200 ms of the user talking over the audible voice, read off the uncancelled twin. */
+   onTalkOver: () => void
++  /** A trusted local mic frame detected speech, including before a transcript arrives. */
++  onTalk?: () => void
+   /** The user muted the call: both captures read as silence, which is not "no echo". */
+   muted: () => boolean
+ }
+@@ -221,6 +223,7 @@ export async function openTalkOverTap(stream: MediaStream, io: TalkOverTapIO): P
+ 
+   const frames = {
+     onFrame: (_frame: Float32Array, talk: TalkFrame) => {
++      if (talk.talking) io.onTalk?.()
+       if (talk.talkOver) {
+         io.onTalkOver()
+       }
+diff --git a/apps/desktop/src/main.tsx b/apps/desktop/src/main.tsx
+index 61b536978f9649d27517c49d664c76d3e5263422..50191d69799c49ca0fd628c185845276cd6a27cf 100644
+--- a/apps/desktop/src/main.tsx
++++ b/apps/desktop/src/main.tsx
+@@ -44,6 +44,7 @@ import { installBootFrame } from './lib/boot-frame'
+ import { installClipboardShim } from './lib/clipboard'
+ import { listenForCloudSignIn } from './lib/cloud-signin'
+ import { installImeEscapeGuard } from './lib/ime'
++import { installVoiceReplyTrace } from './lib/voice-reply-trace'
+ import { installPortalBootAttributes } from './lib/portal-boot'
+ import { queryClient } from './lib/query-client'
+ import { installRendererAnimationPauseState } from './lib/renderer-loop-pause'
+@@ -64,6 +65,7 @@ import { isAuxiliaryWindow, isMainWindow } from './store/windows'
+ import { ThemeProvider } from './themes/context'
+ 
+ installClipboardShim()
++installVoiceReplyTrace()
+ // Desktop and the Webapp: a Cloud machine's refused Nous login, met by a request the user made,
+ // shows the one sign-in prompt.
+ listenForCloudSignIn(refused => void redialAfterNousSignIn(refused))
