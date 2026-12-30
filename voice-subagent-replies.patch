@@ -1,3 +1,265 @@
+diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d61cbdc467482c0ae0c73b5445f0a82850df9ab
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx
+@@ -0,0 +1,69 @@
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { atom } from 'nanostores'
++import type { ReactNode } from 'react'
++import { afterEach, expect, it, vi } from 'vitest'
++import type { ChatMessage } from '@/lib/chat-messages'
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++import { clearSpokenRepliesForTests } from '@/lib/spoken-reply'
++import { $autoSpeakReplies } from '@/store/voice-prefs'
++import { ComposerScopeProvider, MAIN_COMPOSER_SCOPE } from '../scope'
++import { useAutoSpeakReplies } from './use-auto-speak-replies'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++import { voiceReplyReaders } from './live-voice-admissions'
++
++const play = vi.hoisted(() => vi.fn(async () => true))
++const socket = vi.hoisted(() => ({ onState: () => () => {} }))
++vi.mock('@/store/gateway', () => ({ gatewayRouteState: () => ({ gateway: socket, open: true }) }))
++vi.mock('@/lib/voice-playback', () => ({ playSpeechText: play, stopVoicePlayback: vi.fn() }))
++vi.mock('@/store/ambient', () => ({ ownsAmbientCue: async () => true }))
++
++function mount() {
++  const $messages = atom<ChatMessage[]>([])
++  $autoSpeakReplies.set(true)
++  const readers = voiceReplyReaders(() => $messages.get(), 'review-synthetic-chat', () => false)
++  const wrapper = ({children}: {children: ReactNode}) => (
++    <ComposerScopeProvider value={{ ...MAIN_COMPOSER_SCOPE, $messages, profile: 'default' }}>
++      {children}
++    </ComposerScopeProvider>
++  )
++  renderHook(() => useAutoSpeakReplies({conversationActive: false, failureLabel: 'failed', markSpoken: readers.consumePendingResponse,
++    pendingReply: readers.pendingResponse, sessionId: 'review-synthetic-chat'}), { wrapper })
++  return async (row: ChatMessage) => act(async () => { $messages.set([row]) })
++}
++afterEach(() => { cleanup(); $autoSpeakReplies.set(false); clearSpokenRepliesForTests(); play.mockClear() })
++
++it('auto-reads a new ordinary reply with no call', async () => {
++  const show = mount()
++  await show({ id: 'ordinary-row', role: 'assistant', parts: [{type: 'text', text: 'Ordinary answer.'}] })
++  expect(play).toHaveBeenCalledExactlyOnceWith('Ordinary answer.', expect.objectContaining({ source: 'read-aloud' }))
++})
++
++it('keeps general auto-read for a new completion reply when no voice call is running', async () => {
++  const show = mount()
++  await show({ id: 'completion-row', role: 'assistant', delegationReplyTurnId: 'synthetic-turn', parts: [{type: 'text', text: 'Final answer to the completed work.'}] })
++  expect(play).toHaveBeenCalledExactlyOnceWith('Final answer to the completed work.', expect.objectContaining({ source: 'read-aloud' }))
++})
++
++it.each([null, 'gemini-live', 'gpt-live'])('uses one claim for idle auto-read and %s', async engine => {
++  vi.useFakeTimers()
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_: string, run: () => boolean) => run() } })
++  window.localStorage.clear()
++  try {
++    const show = mount()
++    const call = {}
++    const speak = vi.fn(() => true)
++    const scope = { connectionId: 'local', profile: 'default', sessionId: 'review-synthetic-chat' }
++    renderHook(() => useDelegationReplyQueue({ active: true, engine, muted: false, scope,
++      liveConnection: () => call, ownerHeld: () => true, ready: () => true, play: speak }))
++    const row: ChatMessage = { id: 'mixed-final', role: 'assistant', delegationReplyTurnId: 'mixed-wire', parts: [{ type: 'text', text: 'One final.' }] }
++    await show(row)
++    expect(play).toHaveBeenCalledOnce()
++    noteDelegationSpeechEvent(scope, { type: 'message.start', payload: { display_kind: 'async_delegation_complete' } }, 'mixed-wire')
++    noteDelegationSpeechEvent(scope, { type: 'message.complete', payload: { status: 'complete', text: 'One final.' } }, 'mixed-wire', [row])
++    await act(async () => { await vi.advanceTimersByTimeAsync(750) })
++    expect(speak).not.toHaveBeenCalled()
++  } finally {
++    Reflect.deleteProperty(navigator, 'locks')
++    vi.useRealTimers()
++  }
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..08d225dac12ac9192b7ece198fe0b01961be0d7c
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx
+@@ -0,0 +1,181 @@
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++import { createBrowserAmbientCueArbiter } from '@/lib/browser-ambient-cue'
++import { createAmbientClaimArbiter, SPEECH_CLAIM_TTL_MS } from '../../../../../electron/event-dedupe'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++
++const socket = vi.hoisted(() => ({ onState: () => () => {} }))
++vi.mock('@/store/gateway', () => ({ gatewayRouteState: () => ({ gateway: socket, open: true }) }))
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'chat-a' }
++function emit(turn: string, { route = scope, replayed = false, seq = 1 } = {}) {
++  noteDelegationSpeechEvent(route, { type: 'message.start', seq, replayed, payload: { display_kind: 'async_delegation_complete' } }, turn)
++  noteDelegationSpeechEvent(route, { type: 'message.complete', seq: seq + 1, replayed, payload: { status: 'complete', text: turn } }, turn, [
++    { id: `row-${turn}`, role: 'assistant', delegationReplyTurnId: turn, parts: [{ type: 'text', text: turn }] }
++  ])
++}
++function mount(readyNow = true) {
++  let quiet = readyNow
++  const play = vi.fn(() => { quiet = false; return true })
++  const hook = renderHook(({ muted }) => useDelegationReplyQueue({
++    active: true, engine: null, muted, scope, ownerHeld: () => true, ready: () => quiet, play
++  }), { initialProps: { muted: false } })
++  return { play, free: () => { quiet = true }, mute: () => hook.rerender({muted: true}) }
++}
++const tick = (ms = 300) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
++function denyStorage() {
++  const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')!
++  Object.defineProperty(window, 'localStorage', { configurable: true, get: () => { throw new Error('synthetic storage denial') } })
++  return () => Object.defineProperty(window, 'localStorage', descriptor)
++}
++beforeEach(() => {
++  vi.useFakeTimers()
++  vi.stubGlobal('hermesDesktop', {})
++  window.localStorage.clear()
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: async (_: string, run: () => boolean) => run() } })
++})
++afterEach(() => {
++  cleanup()
++  delete document.documentElement.dataset.hermesDesktopHost
++  Reflect.deleteProperty(navigator, 'locks')
++  vi.unstubAllGlobals()
++  vi.useRealTimers()
++})
++
++it('does not read the same final in a second window that was busy for over two minutes', async () => {
++  const first = mount()
++  const second = mount(false)
++  emit('same-final')
++  await tick()
++  expect(first.play).toHaveBeenCalledTimes(1)
++  expect(second.play).not.toHaveBeenCalled()
++  await tick(121_000)
++  second.free()
++  await tick()
++  expect(second.play).not.toHaveBeenCalled()
++})
++
++it('does not read the same final after the real desktop arbiter claim expires', async () => {
++  const arbiter = createAmbientClaimArbiter()
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue: async (key: string) => arbiter(key) })
++  const first = mount()
++  const second = mount(false)
++  emit('same-final-desktop')
++  await tick()
++  expect(first.play).toHaveBeenCalledTimes(1)
++  await tick(SPEECH_CLAIM_TTL_MS + 1_000)
++  second.free()
++  await tick()
++  expect(second.play).not.toHaveBeenCalled()
++})
++
++it('does not play twice when the shared bridge claim fails', async () => {
++  const claim = vi.fn(async () => { throw new Error('synthetic bridge failure') })
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue: claim })
++  const first = mount()
++  const second = mount()
++  emit('no-arbitration')
++  await tick()
++  expect(claim).toHaveBeenCalledTimes(2)
++  expect(first.play).not.toHaveBeenCalled()
++  expect(second.play).not.toHaveBeenCalled()
++})
++
++it('does not play twice through the real Webapp bridge without shared storage or BroadcastChannel', async () => {
++  vi.stubGlobal('BroadcastChannel', undefined)
++  vi.stubGlobal('indexedDB', undefined)
++  const restore = denyStorage()
++  const firstArbiter = createBrowserAmbientCueArbiter({tabId: 'first'})
++  const secondArbiter = createBrowserAmbientCueArbiter({tabId: 'second'})
++  try {
++    const claim = vi.fn(firstArbiter.claim).mockImplementationOnce(firstArbiter.claim).mockImplementationOnce(secondArbiter.claim)
++    vi.stubGlobal('hermesDesktop', { claimAmbientCue: claim })
++    document.documentElement.dataset.hermesDesktopHost = 'browser'
++    const first = mount()
++    const second = mount()
++    emit('webapp-without-arbitration')
++    await tick()
++    expect(claim).not.toHaveBeenCalled()
++    expect(first.play).not.toHaveBeenCalled()
++    expect(second.play).not.toHaveBeenCalled()
++  } finally {
++    firstArbiter.dispose()
++    secondArbiter.dispose()
++    restore()
++  }
++})
++
++it('does not admit foreign connection, foreign profile, foreign session, or replay traffic', async () => {
++  const h = mount()
++  emit('wrong-connection', { route: {...scope, connectionId: 'foreign'} })
++  emit('wrong-profile', { route: {...scope, profile: 'foreign'} })
++  emit('wrong-chat', { route: {...scope, sessionId: 'foreign'} })
++  emit('stale-replay', {replayed: true})
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  emit('current-final', {seq: 20})
++  await tick()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'current-final'}))
++})
++
++it('never plays in a window muted while a browser lock is in flight', async () => {
++  const lock = Promise.withResolvers<void>()
++  const request = vi.fn(async (_: string, run: () => boolean) => { await lock.promise; return run() })
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } })
++  const h = mount()
++  emit('muted-before-lock')
++  await tick()
++  expect(request).toHaveBeenCalledOnce()
++  h.mute()
++  lock.resolve()
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++})
++
++it('cancels started playback when the bound chat changes', async () => {
++  const play = vi.fn(() => true)
++  const cancel = vi.fn()
++  const h = renderHook(({sessionId}) => useDelegationReplyQueue({active: true, engine: null, muted: false,
++    scope: {...scope, sessionId}, ownerHeld: () => true, ready: () => true, play, cancel}),
++    {initialProps: {sessionId: scope.sessionId}})
++  emit('only-in-old-chat')
++  await tick()
++  expect(play).toHaveBeenCalledTimes(1)
++  h.rerender({sessionId: 'new-chat'})
++  expect(cancel).toHaveBeenCalledTimes(1)
++  emit('another-old-chat-event')
++  await tick()
++  expect(play).toHaveBeenCalledTimes(1)
++})
++
++it('fails closed on a browser storage error and still handles the next final', async () => {
++  const restore = denyStorage()
++  const h = mount()
++  emit('unclaimed')
++  try {
++    await tick()
++    expect(h.play).not.toHaveBeenCalled()
++  } finally {
++    restore()
++  }
++  emit('valid-after-invalid')
++  await tick()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'valid-after-invalid'}))
++})
++
++it('does not replay a queued chained final after 128 newer browser claims', async () => {
++  const first = mount()
++  const second = mount(false)
++  emit('evicted-final')
++  await tick()
++  expect(first.play).toHaveBeenCalledOnce()
++  for (let n = 0; n < 128; n++) {
++    first.free()
++    emit(`new-final-${n}`)
++    await tick()
++  }
++  expect(first.play).toHaveBeenCalledTimes(129)
++  second.free()
++  await tick()
++  expect(second.play).not.toHaveBeenCalled()
++})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d2667ed4c
@@ -160,10 +422,10 @@ index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..01417e06801c9ce7d678826e6cbad47edf2df1ee
+index 0000000000000000000000000000000000000000..6c5dbab173905462838053456ce96f2d621286d6
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,135 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
@@ -182,14 +444,12 @@ index 0000000000000000000000000000000000000000..01417e06801c9ce7d678826e6cbad47e
 +}))
 +const claims = vi.hoisted(() => new Set<string>())
 +const holdClaim = vi.hoisted(() => ({ wait: undefined as Promise<boolean> | undefined }))
-+vi.mock('@/store/ambient', () => ({
-+  ownsAmbientCue: async (key: string) => {
-+    if (holdClaim.wait && key.endsWith(':pending-old-claim')) return holdClaim.wait
-+    if (claims.has(key)) return false
-+    claims.add(key)
-+    return true
-+  }
-+}))
++const claimAmbientCue = async (key: string) => {
++  if (holdClaim.wait && key.endsWith(':pending-old-claim')) return holdClaim.wait
++  if (claims.has(key)) return false
++  claims.add(key)
++  return true
++}
 +
 +const scope = { connectionId: 'local', profile: 'default', sessionId: 'chat-a' }
 +function emit(turnId: string, route = scope) {
@@ -244,7 +504,7 @@ index 0000000000000000000000000000000000000000..01417e06801c9ce7d678826e6cbad47e
 +
 +beforeEach(() => {
 +  vi.useFakeTimers()
-+  vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn() })
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue })
 +  claims.clear()
 +  holdClaim.wait = undefined
 +  socket.state = 'open'
@@ -302,19 +562,18 @@ index 0000000000000000000000000000000000000000..01417e06801c9ce7d678826e6cbad47e
 +  expect(h.play).toHaveBeenCalledTimes(1)
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
-index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..1800ec835f35064986f1d5ab2de5cc8896ef36ce 100644
+index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..3d4a64e6ba5dd1f5b17a890d604766e3437e8646 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
-@@ -253,7 +253,7 @@ export function voiceReplyReaders(
-     const last = all.findLast(m => m.role === 'assistant' && !m.hidden)
-     const spoken = resolveSpokenReply(sessionId, all)
+@@ -265,6 +265,7 @@ export function voiceReplyReaders(
  
--    if (!last || last.id === spoken?.id) {
-+    if (!last || last.id === spoken?.id || last.delegationReplyTurnId) {
-       return null
-     }
- 
-@@ -284,7 +284,10 @@ export function voiceReplyReaders(
+     return {
+       id: last.id,
++      delegationTurnId: last.delegationReplyTurnId,
+       pending: Boolean(last.pending),
+       segmentText: lastTextPartText(last),
+       text,
+@@ -284,7 +285,10 @@ export function voiceReplyReaders(
    const turnSpeech = (answerOnly: boolean, turn?: TurnWindow) => {
      const all = messages()
  
@@ -326,6 +585,42 @@ index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..1800ec835f35064986f1d5ab2de5cc88
        answerOnly,
        turnRunning: !turn?.through && turnRunning()
      })
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-auto-speak-replies.ts b/apps/desktop/src/app/chat/composer/hooks/use-auto-speak-replies.ts
+index d3188effbcc52b90ae9e5623737badfaa1bdbc3b..d76113304bf4645d9f55feaeaf8dc98161cff6b1 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-auto-speak-replies.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-auto-speak-replies.ts
+@@ -1,6 +1,7 @@
+ import { useStore } from '@nanostores/react'
+ import { useEffect, useRef } from 'react'
+ 
++import { claimDelegationSpeech, hasDelegationSpeechArbiter } from '@/lib/delegation-replies'
+ import { releaseUnplayedSpokenReply, spokenReplyOf, spokenSegmentKey } from '@/lib/spoken-reply'
+ import { playSpeechText, stopVoicePlayback } from '@/lib/voice-playback'
+ import { ownsAmbientCue } from '@/store/ambient'
+@@ -12,6 +13,7 @@ import { useComposerScope } from '../scope'
+ 
+ interface AutoSpeakReply {
+   id: string
++  delegationTurnId?: string
+   pending: boolean
+   text: string
+   /** Text that identifies this message within its turn: the bubble's last text
+@@ -159,8 +161,13 @@ export function useAutoSpeakReplies({
+       const segmentKey = reply.turnKey ? spokenSegmentKey(reply.turnKey, reply.segmentText ?? reply.text) : null
+       const claimKey = `speak:${segmentKey ?? reply.id}`
+ 
+-      void claimSpeech(reply.turnKey, claimKey).then(owns => {
+-        if (attempt !== attemptSeq) {
++      // Where calls can arbitrate, use the same claim for a delegation final.
++      // Without an arbiter calls stay text-only; keep existing idle auto-read.
++      const claim = reply.delegationTurnId && hasDelegationSpeechArbiter()
++        ? claimDelegationSpeech(reply.delegationTurnId)
++        : claimSpeech(reply.turnKey, claimKey)
++      void claim.then(owns => {
++        if (attempt !== attemptSeq || (reply.delegationTurnId && latest.current.conversationActive)) {
+           return
+         }
+ 
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx
 index 4519407080baa9ae106ed8ae130ed8cc105f3970..0f8b307a5088810029dcaa2479e34c277b530dd3 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx
@@ -385,10 +680,10 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895e
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4dfb69c35ac
+index 0000000000000000000000000000000000000000..275decaee66a6a457729a9ede57efed7ff738b10
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,257 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
@@ -404,13 +699,11 @@ index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4df
 +  gatewayRouteState: () => ({ gateway: socket.state === 'open' ? socket : null, open: socket.state === 'open' })
 +}))
 +const claims = vi.hoisted(() => new Set<string>())
-+vi.mock('@/store/ambient', () => ({
-+  ownsAmbientCue: async (key: string) => {
-+    if (claims.has(key)) return false
-+    claims.add(key)
-+    return true
-+  }
-+}))
++const claimAmbientCue = vi.fn(async (key: string) => {
++  if (claims.has(key)) return false
++  claims.add(key)
++  return true
++})
 +
 +const scope = { connectionId: 'local', profile: 'default', sessionId: 'chat-a' }
 +function emit(turnId: string, route = scope) {
@@ -435,6 +728,9 @@ index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4df
 +    await vi.advanceTimersByTimeAsync(750)
 +  })
 +function mount(mode: string | null = null) {
++  if (mode === 'gemini-live' || mode === 'gpt-live') {
++    document.documentElement.dataset.hermesDesktopHost = 'browser'
++  }
 +  let quiet = true
 +  let call = {}
 +  const ready = () => quiet
@@ -471,13 +767,14 @@ index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4df
 +  vi.useFakeTimers()
 +  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn(async (_key, body) => body()) } })
 +  window.localStorage.clear()
-+  vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn() })
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue })
 +  claims.clear()
 +  socket.state = 'open'
 +  socket.onState.mockClear()
 +})
 +afterEach(() => {
 +  cleanup()
++  delete document.documentElement.dataset.hermesDesktopHost
 +  Reflect.deleteProperty(navigator, 'locks')
 +  vi.unstubAllGlobals()
 +  vi.useRealTimers()
@@ -646,14 +943,13 @@ index 0000000000000000000000000000000000000000..40b28115ef2238952fa29d825ec9e4df
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cbb01bb92d
+index 0000000000000000000000000000000000000000..72a43f0466f0cb184917f02fee928c2108ca7819
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,142 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
-+import { type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
-+import { ownsAmbientCue } from '@/store/ambient'
++import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
 +import { gatewayRouteState } from '@/store/gateway'
 +import { $gatewaySocketStates } from '@/store/gateway-socket-states'
 +
@@ -670,45 +966,9 @@ index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cb
 +}
 +
 +const RETRY_MS = 150
-+const CLAIM_TTL_MS = 120_000
 +const LIVE_QUIET_WAIT_MS = 600
-+// Discard a background update rather than announcing it long after the conversation moved on.
-+const LIVE_MAX_WAIT_MS = 90_000
-+
-+/** Live speech needs a durable same-origin claim. A second window can receive the
-+ * same wire turn well after an ambient claim would expire. Store only its opaque key. */
-+async function claimReply(turnId: string, live: boolean): Promise<boolean> {
-+  const key = `speak:delegation:${turnId}`
-+  // The Webapp ambient bridge can fall back to per-tab claims. Live speech must fail closed.
-+  if (!live && typeof window.hermesDesktop?.claimAmbientCue === 'function') {
-+    return ownsAmbientCue(key)
-+  }
-+  if (!navigator.locks) {
-+    return false // Do not play an unsolicited reply without a cross-window claim.
-+  }
-+  if (live) {
-+    const claimKey = `hermes.liveDelegationSpeechClaim:${turnId}`
-+    return navigator.locks.request(claimKey, () => {
-+      if (window.localStorage.getItem(claimKey) !== null) {
-+        return false
-+      }
-+      window.localStorage.setItem(claimKey, '1')
-+      return true
-+    })
-+  }
-+  return navigator.locks.request('hermes:delegation-speech-claims', () => {
-+    const storageKey = 'hermes.delegationSpeechClaims'
-+    const now = Date.now()
-+    const stored = window.localStorage.getItem(storageKey)
-+    const claims: [string, number][] = stored ? JSON.parse(stored) : []
-+    const recent = claims.filter(([, until]) => until > now)
-+    if (recent.some(([claimed]) => claimed === key)) {
-+      return false
-+    }
-+    window.localStorage.setItem(storageKey, JSON.stringify([...recent, [key, now + CLAIM_TTL_MS]].slice(-128)))
-+    return true
-+  })
-+}
++// Discard a waiting copy before the native shared claim can expire.
++const MAX_WAIT_MS = 90_000
 +
 +/** One queue for one active call and socket. A claim in flight never gives a
 + * stale continuation permission to play, or takes a reply off the queue just
@@ -756,7 +1016,7 @@ index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cb
 +        timer = undefined
 +        return
 +      }
-+      if (liveEngine && (Date.now() - entry.received >= LIVE_MAX_WAIT_MS || entry.call !== latest.current.liveConnection?.())) {
++      if (Date.now() - entry.received >= MAX_WAIT_MS || (liveEngine && entry.call !== latest.current.liveConnection?.())) {
 +        queue.shift()
 +        return
 +      }
@@ -766,8 +1026,7 @@ index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cb
 +      }
 +      if (entry.claim === undefined) {
 +        entry.claim = 'pending'
-+        void claimReply(entry.reply.turnId, liveEngine)
-+          .catch(() => false)
++        void claimDelegationSpeech(entry.reply.turnId)
 +          .then(owned => {
 +            if (!live || queue[0] !== entry) {
 +              return
@@ -791,9 +1050,6 @@ index 0000000000000000000000000000000000000000..a75a140863e75e6bc8e2242f289019cb
 +        return
 +      }
 +      seen.add(reply.turnId)
-+      if (!liveEngine && seen.size > 128) {
-+        seen.delete(seen.values().next().value!)
-+      }
 +      queue.push({ reply, call: call ?? undefined, received: Date.now() })
 +      timer ??= window.setInterval(pump, RETRY_MS)
 +    })
@@ -1198,10 +1454,10 @@ index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..06f258bf1c99f4be4fc496885d149efd704fb54e
+index 0000000000000000000000000000000000000000..a0512ef11422a1402b90e7755b700f7c684ca6b6
 --- /dev/null
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,82 @@
 +import { act, cleanup } from '@testing-library/react'
 +import { afterEach, expect, it, vi } from 'vitest'
 +
@@ -1253,15 +1509,19 @@ index 0000000000000000000000000000000000000000..06f258bf1c99f4be4fc496885d149efd
 +  send(complete('async'))
 +  expect(offer).toHaveBeenCalledTimes(1)
 +  const readers = voiceReplyReaders(() => h.state().messages, undefined, () => false)
-+  expect(readers.pendingResponse()).toBeNull()
++  expect(readers.pendingResponse()?.delegationTurnId).toBe('async')
++  expect(readers.pendingTurnResponse()).toBeNull()
++  expect(readers.pendingLiveAnswer()).toBeNull()
 +  send(['message.start', { turn_id: 'follow-up' }])
 +  send(complete('follow-up', 'A later ordinary reply.'))
 +  expect(h.text()).toBe('A later ordinary reply.')
 +  expect(offer).toHaveBeenCalledTimes(1)
 +  expect(readers.pendingResponse()?.text).toBe('A later ordinary reply.')
++  expect(readers.pendingTurnResponse()?.text).toBe('A later ordinary reply.')
++  expect(readers.pendingLiveAnswer()?.text).toBe('A later ordinary reply.')
 +})
 +
-+it('keeps a delegation reply excluded after a refresh of its exact durable row', () => {
++it('keeps a delegation reply out of ordinary call speech after an exact durable row refresh', () => {
 +  const { h, send } = setup()
 +  send(start('async'))
 +  send(['message.complete', {
@@ -1273,8 +1533,12 @@ index 0000000000000000000000000000000000000000..06f258bf1c99f4be4fc496885d149efd
 +    toChatMessages([{ id: row, role: 'assistant', content: 'Repeated text.' }]), previous
 +  )
 +  const readers = (row: number) => voiceReplyReaders(() => reload(row), undefined, () => false)
-+  expect(readers(11).pendingResponse()).toBeNull()
++  expect(readers(11).pendingResponse()?.delegationTurnId).toBe('async')
++  expect(readers(11).pendingTurnResponse()).toBeNull()
++  expect(readers(11).pendingLiveAnswer()).toBeNull()
 +  expect(readers(12).pendingResponse()?.text).toBe('Repeated text.')
++  expect(readers(12).pendingTurnResponse()?.text).toBe('Repeated text.')
++  expect(readers(12).pendingLiveAnswer()?.text).toBe('Repeated text.')
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
 index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..ff15e55ac1136c60a8db947a5aa34babd6d2426f 100644
@@ -1525,13 +1789,14 @@ index 1264a49061955047a1345895dfbe35f12f1a9bbb..e657619276c2d13989a473e20fbbabe9
    /** Every send a batched prompt row holds (`display_metadata.submission_ids`, `submissionId` among
 diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b724d7b93d5
+index 0000000000000000000000000000000000000000..58c87640049f2b0b1942e517d94dad5287b15b43
 --- /dev/null
 +++ b/apps/desktop/src/lib/delegation-replies.ts
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,129 @@
 +import type { GatewayEvent } from '@hermes/shared'
 +
 +import { type ChatMessage, lastTextPartText } from '@/lib/chat-messages'
++import { isBrowserHostedDesktop } from '@/lib/platform'
 +
 +export interface DelegationSpeech {
 +  id: string
@@ -1546,6 +1811,40 @@ index 0000000000000000000000000000000000000000..911c3e8bb1eec12ad27200cd42790b72
 +  connectionId: string
 +  profile: string
 +  sessionId: string
++}
++
++function nativeSpeechClaim() {
++  return isBrowserHostedDesktop() ? undefined : window.hermesDesktop?.claimAmbientCue
++}
++
++export function hasDelegationSpeechArbiter(): boolean {
++  return typeof nativeSpeechClaim() === 'function' || !!navigator.locks
++}
++
++/** One claim for the wire turn, shared by in-call handoff and idle auto-read.
++ *  Unlike ordinary ambient cues, a delegation claim never falls back per tab. */
++export async function claimDelegationSpeech(turnId: string): Promise<boolean> {
++  try {
++    const claim = nativeSpeechClaim()
++    if (typeof claim === 'function') {
++      return (await claim(`speak:delegation:${turnId}`)) === true
++    }
++    if (!navigator.locks) {
++      return false
++    }
++    // Keep the existing durable live claim key. A delayed delivery in a second
++    // window cannot resurrect an evicted claim. No reply text is stored.
++    const key = `hermes.liveDelegationSpeechClaim:${turnId}`
++    return await navigator.locks.request(key, () => {
++      if (window.localStorage.getItem(key) !== null) {
++        return false
++      }
++      window.localStorage.setItem(key, '1')
++      return true
++    })
++  } catch {
++    return false
++  }
 +}
 +
 +const routeKey = (scope: DelegationSpeechScope) => JSON.stringify([scope.connectionId, scope.profile, scope.sessionId])

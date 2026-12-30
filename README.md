@@ -1,6 +1,6 @@
 # Hermes: speak async subagent replies during a voice call
 
-A subagent finishing in the background can start a new Hermes turn. The full final reply always appears in chat. Supported calls wait for detected quiet, then hand the reply over once; they don't read the completion card or send a new Hermes prompt. Mute, hang-up, chat changes and reconnect discard waiting entries. Live handoff stays text-only if browser locking or storage cannot safely prevent two windows from speaking. Manual read-aloud remains available.
+A subagent finishing in the background can start a new Hermes turn. The full final reply always appears in chat. Supported calls wait for detected quiet, then hand the reply over once; they don't read the completion card or send a new Hermes prompt. Mute, hang-up, chat changes and reconnect discard waiting entries. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. Outside calls, the existing auto-read setting still applies. When strict arbitration is available, idle auto-read and all supported call modes share the same claim for the final reply. Manual read-aloud remains available.
 
 | Voice mode | Subagent reply | How |
 | --- | --- | --- |

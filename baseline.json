@@ -2,19 +2,31 @@
   "version": "1.1.2",
   "commit": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
   "license": "MIT",
-  "patch_sha256": "d8421fa9f6cbc84e7eca166202b59d775ddd4b976b2f9a4811fd8c761e2eeebc",
+  "patch_sha256": "761735beaedb61ac3a37a5038d73da5cec3cb13d2d083017c1f3308169345910",
   "files": {
+    "apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx": {
+      "before": null,
+      "after": "e3bac081a02e8864a0b890d8d1053d4467eb3049900c120b9700f0945a9ecbaf"
+    },
+    "apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx": {
+      "before": null,
+      "after": "2b10e877f5f352fcf1a2aa1230899b6fdb0691c1fcde735ab11d288937013d50"
+    },
     "apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx": {
       "before": null,
       "after": "4b58f69b2da07af2c26fe4150ce7a89453d7be4fa0602b6c748af09d3fe0fdba"
     },
     "apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx": {
       "before": null,
-      "after": "a407a227d15128abd97b3d8822dcf646a55b203f6081e4f80b3e9af5e913b79d"
+      "after": "5755285b58d2eb3d360ea5ec2efb6d83d0421764f9ef332ad68d31103c568a66"
     },
     "apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts": {
       "before": "2cc20d09353c1c328b0d96d1c194ff20308fc3118446a98b25dde1907374ee80",
-      "after": "d63d6ffdac6ddc9fe9e94f031b2506da62f1d50cb444db1f1684e0b1c336ef41"
+      "after": "c61f7919bbb89d52ec3d2404e903f0b3f8bbcae54bab0bd7ffc5f35b4ca44041"
+    },
+    "apps/desktop/src/app/chat/composer/hooks/use-auto-speak-replies.ts": {
+      "before": "4491fa225952f5d87b91f96a5de31dee80f7bc7fd595fbbebf8fb4a60010597e",
+      "after": "2ed687c48eece80dc9e4a14af7acaeedbccddec1fa5502b3be1977517cfbc71b"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx": {
       "before": "6ee9519852bece9c40d22a7ee375672c4cf39ed06ce1d93ad0a40a274dd9cecd",
@@ -26,11 +38,11 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx": {
       "before": null,
-      "after": "96717c3702f14c4c58cadc0d3f9f4dc05aebdedf0857accf60b1aa422d902c71"
+      "after": "52e574f6a5eecc598e6c373c095a51df6fe9b82ffcab867fb2717bd20807257c"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts": {
       "before": null,
-      "after": "5bd465fef910ba54e5348352790b2560e86813e0f14429dfe162bb50b6acae5a"
+      "after": "613db083653c2befbc8cd6e02f294981ef17bae48af2716cb3fcf7e1076d919c"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts": {
       "before": "3ab89efcb456e4110be7741766f3dd3f371ad91227aa06d203b2291f886c6565",
@@ -50,7 +62,7 @@
     },
     "apps/desktop/src/app/session/hooks/use-message-stream/delegation-turn-identity.test.tsx": {
       "before": null,
-      "after": "236456948318b81d1c25c67858504e33e3faeeaf70dea5cd13633075579a8a00"
+      "after": "f4a8c1416fdc962d5eef5e750b0888e62648ddd66508624fd006aa95dac45879"
     },
     "apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts": {
       "before": "53f6846443a094187620c200f781b58361956005c0957b2403101e22513f6b42",
@@ -78,7 +90,7 @@
     },
     "apps/desktop/src/lib/delegation-replies.ts": {
       "before": null,
-      "after": "4f5fac8e8f379c387cdec811dbc6402b2c80824273766bd329ca2250cb481584"
+      "after": "32e50f7e1fb46e564a104933a8afa681a68a9932a9d1d15b1d02eb0a79476e6d"
     },
     "apps/desktop/src/lib/gemini-live.test.ts": {
       "before": "ab37a6cbc69c2cf74e123c72d865943a9eb07fa2a3fb76bfb17e810b7a699b51",
