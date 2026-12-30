@@ -1,0 +1,1395 @@
+diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..73a605e09c483a92eb48f9469b6c0592e87d1abc
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
+@@ -0,0 +1,186 @@
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
++import type { VoiceLiveHandlers } from '@/lib/voice-live'
++import { $voicePlayback } from '@/store/voice-playback'
++import { $bargeInEnabled } from '@/store/voice-prefs'
++
++import { useVoiceConversation } from './use-voice-conversation'
++import { useVoiceLiveConversation } from './use-voice-live-conversation'
++
++type MicCallbacks = { onSpeechStart: () => void; onSilence: () => void }
++const audio = vi.hoisted(() => ({
++  chain: vi.fn<(text: string) => Promise<boolean>>(async () => true),
++  live: vi.fn<(delegation: string | null, text: string) => void>(),
++  cut: vi.fn(),
++  interrupt: vi.fn(),
++  barge: null as BargeMonitorCallbacks | null,
++  mic: null as MicCallbacks | null,
++  handlers: null as VoiceLiveHandlers | null,
++  handle: {
++    cancel: vi.fn(),
++    start: vi.fn(async (callbacks: MicCallbacks) => {
++      audio.mic = callbacks
++    }),
++    stop: vi.fn(async () => null)
++  }
++}))
++
++vi.mock('./use-mic-recorder', async () => ({
++  openSharedMic: (await import('@/test/fake-shared-mic')).openFakeSharedMic,
++  useMicRecorder: () => ({ handle: audio.handle })
++}))
++vi.mock('@/lib/voice-playback', async importOriginal => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  playSpeechText: audio.chain,
++  stopVoicePlayback: audio.cut,
++  markVoicePlaybackInterrupted: audio.interrupt
++}))
++vi.mock('@/lib/voice-barge-in', () => ({
++  monitorSpeechDuringPlayback: (callbacks: BargeMonitorCallbacks) => {
++    audio.barge = callbacks
++    return () => {
++      audio.barge = null
++    }
++  }
++}))
++vi.mock('@/lib/voice-live', async importOriginal => ({
++  ...(await importOriginal<Record<string, unknown>>()),
++  VoiceLiveSession: class {
++    connected = true
++    activeDelegationId = null
++    speak = audio.live
++    close = vi.fn()
++    setMuted = vi.fn()
++    contextWindow = () => []
++    start = async () => {}
++    constructor(handlers: VoiceLiveHandlers) {
++      audio.handlers = handlers
++    }
++  }
++}))
++
++const offer = { id: 'synthetic-final', text: 'The background work is finished.' }
++const options = () => ({
++  busy: false,
++  enabled: true,
++  consumePendingResponse: vi.fn(),
++  pendingResponse: () => null,
++  onSubmit: vi.fn(),
++  onInterrupt: vi.fn(),
++  onTranscribeAudio: vi.fn(async () => ''),
++  seedHistory: () => []
++})
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  $bargeInEnabled.set(true)
++  $voicePlayback.set({ audioElement: null, status: 'idle', messageId: null, sequence: 0, source: null })
++})
++afterEach(cleanup)
++
++it('hands a completed reply to the realtime call without a new turn', async () => {
++  const callbacks = options()
++  const h = renderHook(() => useVoiceLiveConversation(callbacks))
++  await act(async () => {
++    await h.result.current.start()
++  })
++  act(() => h.result.current.playDelegationReply(offer))
++  expect(audio.live).toHaveBeenCalledExactlyOnceWith(null, offer.text)
++  expect(callbacks.onSubmit).not.toHaveBeenCalled()
++})
++
++it('hands a completed reply to chained playback and reads no new user turn', async () => {
++  const callbacks = options()
++  const h = renderHook(() => useVoiceConversation(callbacks))
++  await act(async () => {
++    await h.result.current.start()
++  })
++  expect(h.result.current.status).toBe('listening')
++  await act(async () => {
++    h.result.current.playDelegationReply(offer)
++  })
++  expect(audio.chain).toHaveBeenCalledExactlyOnceWith(
++    offer.text,
++    expect.objectContaining({ source: 'voice-conversation' })
++  )
++  expect(callbacks.onSubmit).not.toHaveBeenCalled()
++})
++
++it('does not start conversational speech over a user already speaking', async () => {
++  const h = renderHook(() => useVoiceConversation(options()))
++  await act(async () => {
++    await h.result.current.start()
++  })
++  act(() => audio.mic?.onSpeechStart())
++  expect(h.result.current.delegationReplyReady()).toBe(false)
++})
++
++it('chained barge-in stops playback without interrupting a Hermes turn', async () => {
++  const callbacks = options()
++  const h = renderHook(() => useVoiceConversation(callbacks))
++  await act(async () => {
++    await h.result.current.start()
++  })
++  const done = Promise.withResolvers<boolean>()
++  audio.chain.mockReturnValueOnce(done.promise)
++  act(() => h.result.current.playDelegationReply(offer))
++  act(() => audio.barge?.onSpeech(true))
++  expect(audio.interrupt).toHaveBeenCalledOnce()
++  expect(audio.cut).toHaveBeenCalled()
++  expect(callbacks.onInterrupt).not.toHaveBeenCalled()
++  await act(async () => {
++    done.resolve(false)
++  })
++})
++
++it('realtime keeps the update silent until the user and transport give up the floor', async () => {
++  vi.useFakeTimers()
++  try {
++    const h = renderHook(() => useVoiceLiveConversation(options()))
++    await act(async () => {
++      await h.result.current.start()
++    })
++    act(() => audio.handlers?.onUserSpeaking?.(true))
++    expect(h.result.current.playDelegationReply(offer)).toBe(false)
++    act(() => audio.handlers?.onUserSpeaking?.(false))
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(1_600)
++    })
++    act(() => audio.handlers?.onSpeakingChange?.(true))
++    expect(h.result.current.playDelegationReply(offer)).toBe(false)
++    act(() => audio.handlers?.onSpeakingChange?.(false))
++    await act(async () => {
++      await vi.advanceTimersByTimeAsync(700)
++    })
++    act(() => {
++      expect(h.result.current.playDelegationReply(offer)).toBe(true)
++    })
++    expect(audio.live).toHaveBeenCalledOnce()
++  } finally {
++    vi.useRealTimers()
++  }
++})
++
++it('mute cuts the chained update and unmuting does not replay it', async () => {
++  const h = renderHook(() => useVoiceConversation(options()))
++  await act(async () => {
++    await h.result.current.start()
++  })
++  const done = Promise.withResolvers<boolean>()
++  audio.chain.mockReturnValueOnce(done.promise)
++  act(() => {
++    h.result.current.playDelegationReply(offer)
++  })
++  act(() => h.result.current.toggleMute())
++  expect(audio.cut).toHaveBeenCalled()
++  expect(h.result.current.delegationReplyReady()).toBe(false)
++  await act(async () => {
++    done.resolve(false)
++  })
++  await act(async () => {
++    h.result.current.toggleMute()
++  })
++  expect(audio.chain).toHaveBeenCalledOnce()
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
+index a24258bb351f5a6e2ea4c524540c2ce00f0e8e4f..5bac58e804c66768233c6b4547b4707b8df58cd1 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts
+@@ -240,6 +240,21 @@ export function useLiveVoiceAdmissions(
+ // A voice aside or steer row joins the running turn; any other user row starts a turn.
+ const continuesTurn = (message: ChatMessage) => message.voiceAside === true
+ 
++/** Completion replies belong to the call's final-only queue, not generic readers. */
++function followsDelegationNotice(messages: ChatMessage[], assistantId: string): boolean {
++  const index = messages.findIndex(message => message.id === assistantId)
++  for (let i = index - 1; i >= 0; i -= 1) {
++    const message = messages[i]
++    if (message.asyncResultKind) {
++      return message.asyncResultKind === 'delegation'
++    }
++    if (message.role === 'user' && !continuesTurn(message)) {
++      return false
++    }
++  }
++  return false
++}
++
+ /** A chat's reply readers for voice: `messages()` reads its rows now, `sessionId` names whose
+  *  spoken-reply ledger, `turnRunning()` whether a turn runs. */
+ export function voiceReplyReaders(
+@@ -253,7 +268,7 @@ export function voiceReplyReaders(
+     const last = all.findLast(m => m.role === 'assistant' && !m.hidden)
+     const spoken = resolveSpokenReply(sessionId, all)
+ 
+-    if (!last || last.id === spoken?.id) {
++    if (!last || last.id === spoken?.id || followsDelegationNotice(all, last.id)) {
+       return null
+     }
+ 
+@@ -284,7 +299,16 @@ export function voiceReplyReaders(
+   const turnSpeech = (answerOnly: boolean, turn?: TurnWindow) => {
+     const all = messages()
+ 
+-    return collectUnspokenTurnSpeech(inTurnWindow(all, turn), resolveSpokenReply(sessionId, all)?.id ?? null, continuesTurn, {
++    const spoken = resolveSpokenReply(sessionId, all)?.id ?? null
++    const window = inTurnWindow(all, turn)
++    let delegation = window[0] ? followsDelegationNotice(all, window[0].id) : false
++    const eligible = window.filter(message => {
++      if (message.asyncResultKind || (message.role === 'user' && !continuesTurn(message))) {
++        delegation = message.asyncResultKind === 'delegation'
++      }
++      return !delegation || message.role !== 'assistant' || message.id === spoken
++    })
++    return collectUnspokenTurnSpeech(eligible, spoken, continuesTurn, {
+       answerOnly,
+       turnRunning: !turn?.through && turnRunning()
+     })
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx
+index 4519407080baa9ae106ed8ae130ed8cc105f3970..0f8b307a5088810029dcaa2479e34c277b530dd3 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.test.tsx
+@@ -78,7 +78,8 @@ vi.mock('@/store/composer-input-history', () => ({
+ }))
+ 
+ vi.mock('@/store/gateway', () => ({
+-  $gateway: { get: () => null }
++  $gateway: { get: () => null },
++  gatewayRouteState: () => ({ gateway: null, open: false })
+ }))
+ 
+ vi.mock('@/store/notifications', () => ({
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
+index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..3817ce3cb37c4597c23899ba16f1b7e369e04b0f 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
+@@ -28,6 +28,7 @@ import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversatio
+ import { resetBrowseState } from '@/store/composer-input-history'
+ import { serverOwnsComposerQueue } from '@/store/composer-queue'
+ import { recordFeatureUse } from '@/store/desktop-metrics'
++import { normalizeProfileKey } from '@/store/profile'
+ import { notify, notifyError } from '@/store/notifications'
+ import { requestRoute } from '@/store/recovery-requests'
+ import { $todosBySession } from '@/store/todos'
+@@ -65,6 +66,7 @@ import type { ChatBarProps } from '../types'
+ 
+ import { type LiveAdmission, useLiveVoiceAdmissions, voiceReplyReaders } from './live-voice-admissions'
+ import { useAutoSpeakReplies } from './use-auto-speak-replies'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
+ import { useVoiceConversation } from './use-voice-conversation'
+ import { useVoiceLiveConversation } from './use-voice-live-conversation'
+ import { chatLiveHistory } from './use-voice-live-prewarm'
+@@ -658,6 +660,21 @@ export function useComposerVoice({
+     wordsStore: chainedConversation.liveTranscript
+   }
+   const conversation = liveEngineActive ? liveConversation : chainedView
++  const callPin = callOwnerRef.current
++  useDelegationReplyQueue({
++    active: voiceConversationActive,
++    cancel: conversation.cancelDelegationReply,
++    muted: conversation.muted,
++    engine: activeLiveMode,
++    scope: callPin && sessionId ? {
++      connectionId: callPin.resolved.connectionId ?? 'local',
++      profile: normalizeProfileKey(callPin.resolved.profile),
++      sessionId
++    } : null,
++    ownerHeld: () => Boolean(callPin && callOwnerRef.current === callPin && voiceOwnerPinHeld(voiceActionHost, callPin)),
++    ready: conversation.delegationReplyReady,
++    play: conversation.playDelegationReply
++  })
+ 
+   useEffect(() => {
+     if (!voiceConversationActive) {
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6b75572dec03276deefe1b320a37e4f303ebf87
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
+@@ -0,0 +1,166 @@
++import { act, cleanup, renderHook } from '@testing-library/react'
++import { afterEach, beforeEach, expect, it, vi } from 'vitest'
++
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++
++const socket = vi.hoisted(() => ({
++  state: 'open',
++  onState: vi.fn<(callback: (state: string) => void) => () => void>(() => () => {})
++}))
++vi.mock('@/store/gateway', () => ({
++  gatewayRouteState: () => ({ gateway: socket.state === 'open' ? socket : null, open: socket.state === 'open' })
++}))
++const claims = vi.hoisted(() => new Set<string>())
++vi.mock('@/store/ambient', () => ({
++  ownsAmbientCue: async (key: string) => {
++    if (claims.has(key)) return false
++    claims.add(key)
++    return true
++  }
++}))
++
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'chat-a' }
++function emit(turnId: string, route = scope) {
++  noteDelegationSpeechEvent(
++    route,
++    { type: 'message.start', payload: { display_kind: 'async_delegation_complete' } },
++    turnId
++  )
++  noteDelegationSpeechEvent(
++    route,
++    { type: 'message.complete', payload: { status: 'complete', text: turnId } },
++    turnId,
++    [
++      { id: `card-${turnId}`, role: 'system', parts: [], messageUid: turnId, asyncResultKind: 'delegation' },
++      { id: turnId, role: 'assistant', parts: [{ type: 'text', text: turnId }] }
++    ]
++  )
++}
++
++const tick = () =>
++  act(async () => {
++    await vi.advanceTimersByTimeAsync(300)
++  })
++function mount() {
++  let quiet = true
++  const ready = () => quiet
++  const play = vi.fn(() => {
++    quiet = false
++    return true
++  })
++  const ownerHeld = () => true
++  const hook = renderHook(
++    ({ active, muted, route }) =>
++      useDelegationReplyQueue({
++        active,
++        muted,
++        scope: route,
++        ownerHeld,
++        ready,
++        play
++      }),
++    { initialProps: { active: true, muted: false, route: scope } }
++  )
++  return {
++    ...hook,
++    play,
++    setQuiet: (next: boolean) => {
++      quiet = next
++    }
++  }
++}
++
++beforeEach(() => {
++  vi.useFakeTimers()
++  vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn() })
++  claims.clear()
++  socket.state = 'open'
++  socket.onState.mockClear()
++})
++afterEach(() => {
++  cleanup()
++  vi.unstubAllGlobals()
++  vi.useRealTimers()
++})
++
++it('queues two finals while speech holds the floor and drains once each in order', async () => {
++  const h = mount()
++  h.setQuiet(false)
++  emit('first')
++  emit('second')
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++  h.setQuiet(true)
++  await tick()
++  expect(h.play).toHaveBeenCalledTimes(1)
++  h.setQuiet(true)
++  await tick()
++  expect(h.play.mock.calls).toEqual([
++    [expect.objectContaining({ text: 'first' })],
++    [expect.objectContaining({ text: 'second' })]
++  ])
++  h.setQuiet(true)
++  await tick()
++  expect(h.play).toHaveBeenCalledTimes(2)
++})
++
++it.each(['mute', 'hang-up', 'chat switch', 'reconnect'])('drops a waiting reply on %s', async why => {
++  const h = mount()
++  h.setQuiet(false)
++  emit('private')
++  await tick()
++  if (why === 'reconnect') {
++    const stateChanged = socket.onState.mock.calls[0]?.[0]
++    expect(stateChanged).toBeTypeOf('function')
++    socket.state = 'connecting'
++    stateChanged?.('connecting')
++    socket.state = 'open'
++  } else {
++    h.rerender({
++      active: why !== 'hang-up',
++      muted: why === 'mute',
++      route: why === 'chat switch' ? { ...scope, sessionId: 'chat-b' } : scope
++    })
++  }
++  h.setQuiet(true)
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++})
++
++it('uses the shared speech claim so two eligible windows never both play', async () => {
++  const first = mount()
++  const second = mount()
++  emit('same-wire-turn')
++  await tick()
++  expect(first.play.mock.calls.length + second.play.mock.calls.length).toBe(1)
++})
++
++it('uses the browser cross-tab claim when the Webapp bridge has no native speech claim', async () => {
++  // The browser host installs a Desktop-shaped bridge, but it has no Electron IPC claim.
++  vi.stubGlobal('hermesDesktop', {})
++  const request = vi.fn(async (_key: string, body: () => boolean) => body())
++  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } })
++  window.localStorage.removeItem('hermes.delegationSpeechClaims')
++  try {
++    const first = mount()
++    const second = mount()
++    emit('browser-wire-turn')
++    await tick()
++    expect(request).toHaveBeenCalledTimes(2)
++    expect(first.play.mock.calls.length + second.play.mock.calls.length).toBe(1)
++  } finally {
++    Reflect.deleteProperty(navigator, 'locks')
++    vi.unstubAllGlobals()
++    window.localStorage.removeItem('hermes.delegationSpeechClaims')
++  }
++})
++
++it('stays silent if this browser cannot secure a cross-window claim', async () => {
++  vi.stubGlobal('hermesDesktop', {})
++  const h = mount()
++  emit('unclaimed')
++  await tick()
++  expect(h.play).not.toHaveBeenCalled()
++})
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c2025fa86fea80d0299e992fa6fd571b873216b
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
+@@ -0,0 +1,144 @@
++import { useLayoutEffect, useRef } from 'react'
++
++import { type DelegationSpeech, type DelegationSpeechScope, watchDelegationReplies } from '@/lib/delegation-replies'
++import { ownsAmbientCue } from '@/store/ambient'
++import { gatewayRouteState } from '@/store/gateway'
++
++interface Options {
++  active: boolean
++  cancel?: () => void
++  engine?: string | null
++  muted: boolean
++  scope: DelegationSpeechScope | null
++  ownerHeld: () => boolean
++  ready: () => boolean
++  play: (reply: DelegationSpeech) => boolean
++}
++
++const RETRY_MS = 150
++const CLAIM_TTL_MS = 120_000
++
++/** Electron's existing speech claim; browser tabs instead share a short-lived,
++ * origin-local claim (only an opaque wire turn id, never reply text). */
++async function claimReply(turnId: string): Promise<boolean> {
++  const key = `speak:delegation:${turnId}`
++  if (typeof window.hermesDesktop?.claimAmbientCue === 'function') {
++    return ownsAmbientCue(key)
++  }
++  if (!navigator.locks) {
++    return false // Do not play an unsolicited reply without a cross-window claim.
++  }
++  return navigator.locks.request('hermes:delegation-speech-claims', () => {
++    const storageKey = 'hermes.delegationSpeechClaims'
++    const now = Date.now()
++    const stored = window.localStorage.getItem(storageKey)
++    const claims: [string, number][] = stored ? JSON.parse(stored) : []
++    const recent = claims.filter(([, until]) => until > now)
++    if (recent.some(([claimed]) => claimed === key)) {
++      return false
++    }
++    window.localStorage.setItem(storageKey, JSON.stringify([...recent, [key, now + CLAIM_TTL_MS]].slice(-128)))
++    return true
++  })
++}
++
++/** One queue for one active call and socket. A claim in flight never gives a
++ * stale continuation permission to play, or takes a reply off the queue just
++ * because the voice floor became busy while the claim was pending. */
++export function useDelegationReplyQueue(options: Options) {
++  const latest = useRef(options)
++  latest.current = options
++  const { active, engine, muted, scope } = options
++  const connectionId = scope?.connectionId
++  const profile = scope?.profile
++  const sessionId = scope?.sessionId
++
++  useLayoutEffect(() => {
++    if (!active || muted || !connectionId || !profile || !sessionId) {
++      return
++    }
++
++    const route = () => gatewayRouteState(connectionId, profile)
++    const gateway = route().gateway
++    if (!gateway) {
++      return
++    }
++    const held = () => {
++      const current = latest.current
++      return (
++        current.active &&
++        !current.muted &&
++        current.scope?.connectionId === connectionId &&
++        current.scope.profile === profile &&
++        current.scope.sessionId === sessionId &&
++        current.ownerHeld() &&
++        route().gateway === gateway
++      )
++    }
++    const cancelPlayback = latest.current.cancel
++    const queue: { reply: DelegationSpeech & { turnId: string }; claim?: boolean }[] = []
++    const seen = new Set<string>()
++    let timer: number | undefined
++    let live = true
++    let claiming = false
++
++    const pump = () => {
++      const entry = queue[0]
++      if (!entry) {
++        window.clearInterval(timer)
++        timer = undefined
++        return
++      }
++      if (!live || !held() || claiming || !latest.current.ready()) {
++        return
++      }
++      if (entry.claim === undefined) {
++        claiming = true
++        void claimReply(entry.reply.turnId)
++          .catch(() => false)
++          .then(owned => {
++            claiming = false
++            if (!live || queue[0] !== entry) {
++              return
++            }
++            entry.claim = owned
++            pump()
++          })
++        return
++      }
++      if (!entry.claim || latest.current.play(entry.reply)) {
++        queue.shift()
++      }
++    }
++
++    const watcher = watchDelegationReplies({ connectionId, profile, sessionId }, reply => {
++      if (!held() || seen.has(reply.turnId)) {
++        return
++      }
++      seen.add(reply.turnId)
++      if (seen.size > 128) {
++        seen.delete(seen.values().next().value!)
++      }
++      queue.push({ reply })
++      timer ??= window.setInterval(pump, RETRY_MS)
++    })
++    const clear = () => {
++      queue.length = 0
++      watcher.reset()
++      cancelPlayback?.()
++      window.clearInterval(timer)
++      timer = undefined
++    }
++    const offState = gateway.onState(state => {
++      if (state !== 'open') {
++        clear()
++      }
++    })
++    return () => {
++      live = false
++      offState()
++      clear()
++      watcher.stop()
++    }
++  }, [active, connectionId, engine, muted, profile, sessionId])
++}
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
+index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296471c578c 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
+@@ -29,6 +29,8 @@ import { $voicePlayback } from '@/store/voice-playback'
+ import { $bargeInEnabled, $bargeInThresholdMultiplier, $voiceSilenceMs } from '@/store/voice-prefs'
+ import type { VoicePrompts } from '@/store/voice-prompts'
+ 
++import type { DelegationSpeech } from '@/lib/delegation-replies'
++
+ import { useComposerScope } from '../scope'
+ 
+ import { type MicRecording, useMicRecorder } from './use-mic-recorder'
+@@ -283,6 +285,8 @@ export function useVoiceConversation({
+   const turnTimeoutRef = useRef<number | null>(null)
+   const pendingStartRef = useRef(false)
+   const turnClosingRef = useRef(false)
++  const listeningSpeechRef = useRef(false)
++  const delegationSpeechRef = useRef<DelegationSpeech | null>(null)
+   const meterFailuresRef = useRef(0)
+   const awaitingSpokenResponseRef = useRef(false)
+   // The live conversation. Every await in a turn is followed by a check that
+@@ -744,6 +748,7 @@ export function useVoiceConversation({
+ 
+       take = listener.beginTake(conversation.owner)
+       takeRef.current = take
++      listeningSpeechRef.current = false
+       // VAD tuning mirrors `speech.voice.mode` defaults so the browser loop matches the CLI.
+       // The hold is the take's: adaptive on the live transcript while STT streams, else
+       // `voice.silence_duration` (seeded by useHermesConfig) when the user set it, else the
+@@ -753,7 +758,10 @@ export function useVoiceConversation({
+         silenceLevel: 0.075,
+         silenceMs: take.holdMs,
+         idleSilenceMs: stopPendingRef.current ? STOP_FOLLOW_UP_MS : IDLE_LISTEN_MS,
+-        onSpeechStart: take.speechStarted,
++        onSpeechStart: () => {
++          listeningSpeechRef.current = true
++          take?.speechStarted()
++        },
+         onPcm: take.pushPcm,
+         onError: error => {
+           notifyError(error, voiceCopy.microphoneFailed)
+@@ -813,7 +821,7 @@ export function useVoiceConversation({
+   }, [handle, handleTurn, listener, onFatalError, pauseWakeBeforeFirstOpen, voiceCopy])
+ 
+   const settleAfterSpeech = useCallback(
+-    (barged: boolean, stoppedDuringSetup = false) => {
++    (barged: boolean, stoppedDuringSetup = false, externalReply = false) => {
+       timing.mark('playback_end')
+       timing.finish()
+       ackGate.reset()
+@@ -822,7 +830,7 @@ export function useVoiceConversation({
+         stoppedDuringSetup ||
+         (speechStartSequenceRef.current > 0 && $voicePlayback.get().sequence > speechStartSequenceRef.current)
+ 
+-      if (barged || stoppedExternally || !awaitingSpokenResponseRef.current) {
++      if (!externalReply && (barged || stoppedExternally || !awaitingSpokenResponseRef.current)) {
+         awaitingSpokenResponseRef.current = false
+         consumePendingResponse()
+       }
+@@ -1114,7 +1122,7 @@ export function useVoiceConversation({
+         const replyStartedAt = replySpeechStartedAtRef.current
+         const attributed = replyStartedAt !== null && audibleSpeechBetween(replyStartedAt, now) !== ''
+         const audible = audibleSpeechBetween(now - BARGE_ECHO_WINDOW_MS, now)
+-        const wholeReply = duringPlayback && !attributed ? (pendingResponse()?.text ?? '') : ''
++        const wholeReply = duringPlayback && !attributed ? (delegationSpeechRef.current?.text ?? pendingResponse()?.text ?? '') : ''
+         bargeEchoTextRef.current = audible || wholeReply
+         bargeCapturePendingRef.current = true
+         bargedRef.current = true
+@@ -1135,7 +1143,7 @@ export function useVoiceConversation({
+ 
+         // Mid-generation: the transcript decides (submitCapturedUtterance): an aside joins the
+         // running turn, a cancel interrupts it.
+-        bargedMidTurnRef.current = busyRef.current
++        bargedMidTurnRef.current = delegationSpeechRef.current === null && busyRef.current
+       },
+       onUtterance: audio => {
+         const take = bargeTakeRef.current
+@@ -1503,6 +1511,7 @@ export function useVoiceConversation({
+     pendingStartRef.current = false
+     stopPendingRef.current = false
+     clearTurnTimeout()
++    delegationSpeechRef.current = null
+     stopVoicePlayback()
+     releaseCapture()
+     turnClosingRef.current = false
+@@ -1565,6 +1574,10 @@ export function useVoiceConversation({
+     setMuted(next)
+ 
+     if (next) {
++      if (delegationSpeechRef.current) {
++        delegationSpeechRef.current = null
++        stopVoicePlayback()
++      }
+       // Muted means no audio leaves the device: the shared mic closes too and reopens on unmute.
+       clearTurnTimeout()
+       releaseCapture()
+@@ -1752,5 +1765,55 @@ export function useVoiceConversation({
+     wasEnabledRef.current = enabled
+   }, [callOwner, enabled, end, start])
+ 
+-  return { end, levelStore, liveTranscript: listener.liveTranscript, muted, start, status, stopTurn, toggleMute }
++  const delegationReplyReady = () => Boolean(
++    enabledRef.current && !mutedRef.current && !busyRef.current &&
++    conversationRef.current?.speaks && statusRef.current === 'listening' &&
++    !listeningSpeechRef.current && !turnClosingRef.current && !stopPendingRef.current &&
++    !bargeCapturePendingRef.current && !awaitingSpokenResponseRef.current &&
++    !delegationSpeechRef.current && $voicePlayback.get().status === 'idle'
++  )
++
++  const playDelegationReply = (reply: DelegationSpeech) => {
++    const call = conversationRef.current
++    if (!call || !delegationReplyReady()) {
++      return false
++    }
++
++    // Stop the quiet listening take, not the shared mic. A barge-in still uses
++    // the same pre-roll, playback cancellation and utterance capture as a normal reply.
++    clearTurnTimeout()
++    handle.cancel()
++    takeRef.current?.cancel()
++    takeRef.current = null
++    delegationSpeechRef.current = reply
++    replySpeechStartedAtRef.current = Date.now()
++    setStatus('speaking')
++    ensureBargeMonitor()
++    const settle = () => {
++      if (conversationRef.current !== call || delegationSpeechRef.current !== reply) {
++        return
++      }
++      delegationSpeechRef.current = null
++      settleAfterSpeech(bargedRef.current, false, true)
++    }
++    void playSpeechText(reply.text, { ...call.owner, messageId: reply.id, source: 'voice-conversation' }).then(
++      settle, error => {
++        if (delegationSpeechRef.current === reply) {
++          notifyError(error, voiceCopy.playbackFailed)
++          settle()
++        }
++      }
++    )
++    return true
++  }
++
++  const cancelDelegationReply = () => {
++    if (delegationSpeechRef.current) {
++      delegationSpeechRef.current = null
++      stopVoicePlayback()
++      settleAfterSpeech(bargedRef.current, false, true)
++    }
++  }
++
++  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
+ }
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
+index d33e00352e21b89d1861bfcf56e433bc78e43320..38e529d4eb43654ae0c1b9e4d1697ebde4a67c7c 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
++++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
+@@ -2,6 +2,7 @@ import { atom, type WritableAtom } from 'nanostores'
+ import { useCallback, useEffect, useRef, useState } from 'react'
+ 
+ import type { OwnerScope } from '@/api/client'
++import type { DelegationSpeech } from '@/lib/delegation-replies'
+ import { useI18n } from '@/i18n'
+ import { sanitizeTextForSpeech } from '@/lib/speech-text'
+ import {
+@@ -23,6 +24,7 @@ import { isVoiceStatusQuestion, isVoiceStopCommand, withoutStatusQuestions } fro
+ import type { BusyInputMode } from '@/store/busy-input-mode'
+ import { notify, notifyError } from '@/store/notifications'
+ import type { VoicePrompts } from '@/store/voice-prompts'
++import { $voicePlayback } from '@/store/voice-playback'
+ import type { VoiceSpokenLineSink } from '@/store/voice-spoken-lines'
+ 
+ import { useComposerScope } from '../scope'
+@@ -217,6 +219,8 @@ export function useVoiceLiveConversation({
+   const voiceCopy = t.notifications.voice
+   const [status, setStatus] = useState<ConversationStatus>('idle')
+   const [muted, setMuted] = useState(false)
++  const mutedRef = useRef(false)
++  const delegationSpeechSession = useRef<null | { session: VoiceLiveTransport; heard: boolean }>(null)
+   // Level is a coarse speaking/quiet signal here, but it shares the composer's
+   // level-store contract so the meter never lands in ChatBar's render path.
+   // Lazily initialized inside the ref: useRef(atom(0)) would allocate and
+@@ -1217,6 +1221,14 @@ export function useVoiceLiveConversation({
+       }),
+       onSpeakingChange: whileCurrent(speaking => {
+         floor.mouthSpeakingChange(speaking, Date.now())
++        const reading = delegationSpeechSession.current
++        if (reading?.session === session) {
++          if (speaking) {
++            reading.heard = true
++          } else if (reading.heard && (session.delegationSpeechReady?.() ?? true)) {
++            delegationSpeechSession.current = null
++          }
++        }
+ 
+         if (speaking) {
+           voiceOutput()
+@@ -1272,6 +1284,7 @@ export function useVoiceLiveConversation({
+ 
+     sessionRef.current = session
+     startingRef.current = false
++    mutedRef.current = false
+     setMuted(false)
+     setStatus('thinking')
+ 
+@@ -1613,15 +1626,53 @@ export function useVoiceLiveConversation({
+     status
+   ])
+ 
+-  const toggleMute = useCallback(() => {
+-    setMuted(value => {
+-      const next = !value
+-      sessionRef.current?.setMuted(next)
++  const delegationReplyReady = () => {
++    const session = sessionRef.current
++    return Boolean(
++      enabledRef.current && session?.connected && !mutedRef.current && !busyRef.current &&
++      delegationRef.current === null && !handOffs.inFlight && !handOffs.retrying &&
++      floorRef.current.free(Date.now()) && $voicePlayback.get().status === 'idle' &&
++      (session.delegationSpeechReady?.() ?? true)
++    )
++  }
++
++  const playDelegationReply = ({ text }: DelegationSpeech) => {
++    const session = sessionRef.current
++    if (!session || !delegationReplyReady()) {
++      return false
++    }
++
++    const speech = sanitizeTextForSpeech(text).trim()
++    if (speech) {
++      delegationSpeechSession.current = { session, heard: false }
++      session.speak(null, speech)
++    }
++    return true
++  }
+ 
+-      return next
+-    })
++  const cancelDelegationReply = useCallback(() => {
++    const session = sessionRef.current
++    if (session && delegationRef.current === null && delegationSpeechSession.current?.session === session &&
++        !(session.delegationSpeechReady?.() ?? !speakingRef.current)) {
++      if (session.cancelDelegationSpeech) {
++        session.cancelDelegationSpeech()
++      } else {
++        session.dropQueuedSpeech?.()
++      }
++    }
++    delegationSpeechSession.current = null
+   }, [])
+ 
++  const toggleMute = useCallback(() => {
++    const next = !mutedRef.current
++    mutedRef.current = next
++    if (next) {
++      cancelDelegationReply()
++    }
++    sessionRef.current?.setMuted(next)
++    setMuted(next)
++  }, [cancelDelegationReply])
++
+   /** No explicit turn boundary in full duplex; a nudge tells the voice to answer now. */
+   const stopTurn = useCallback(() => {
+     sessionRef.current?.instruct('The user has finished speaking. Respond now to what they said.')
+@@ -1668,6 +1719,9 @@ export function useVoiceLiveConversation({
+ 
+   return {
+     cancelPending,
++    cancelDelegationReply,
++    delegationReplyReady,
++    playDelegationReply,
+     end,
+     levelStore,
+     micLevelStore: micFeed.level,
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..8959e8a4139009324e68ae140f8aedfa1b4d931a
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx
+@@ -0,0 +1,94 @@
++import { act, cleanup } from '@testing-library/react'
++import { afterEach, expect, it, vi } from 'vitest'
++
++import { renderMessageStream, type GatewayFrame } from './test-harness'
++import { watchDelegationReplies } from '@/lib/delegation-replies'
++
++const scope = { connectionId: 'local', profile: 'default', sessionId: 'test-session' }
++const start = (id: string, kind = 'async_delegation_complete'): GatewayFrame => [
++  'message.start',
++  { turn_id: id, display_kind: kind, display_text: 'Raw completion card', text: 'Internal data' }
++]
++const complete = (id: string, text = 'Final visible reply.'): GatewayFrame => [
++  'message.complete',
++  { turn_id: id, status: 'complete', text }
++]
++
++function setup() {
++  const h = renderMessageStream(scope.sessionId)
++  const send = ([type, payload]: GatewayFrame, overrides = {}) =>
++    act(() =>
++      h.handleEvent({
++        type,
++        payload,
++        session_id: scope.sessionId,
++        profile: scope.profile,
++        ...overrides
++      })
++    )
++  const offer = vi.fn()
++  const watch = watchDelegationReplies(scope, offer)
++  stops.push(watch.stop)
++  return { send, offer, watch }
++}
++
++const stops: (() => void)[] = []
++afterEach(() => {
++  stops.splice(0).forEach(stop => stop())
++  cleanup()
++})
++
++it('emits the final visible reply once, never the raw card, interim, or a duplicate', () => {
++  const { send, offer } = setup()
++  send(start('a'))
++  send(['message.interim', { turn_id: 'a', text: 'A working note.' }])
++  expect(offer).not.toHaveBeenCalled()
++  send(complete('a'))
++  send(complete('a'))
++  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'Final visible reply.', turnId: 'a' }))
++})
++
++it('emits two close completions even when their wording is the same', () => {
++  const { send, offer } = setup()
++  for (const id of ['a', 'b']) {
++    send(start(id))
++    send(complete(id))
++  }
++  expect(offer.mock.calls.map(([reply]) => reply.turnId)).toEqual(['a', 'b'])
++})
++
++it.each(['process_complete', 'ordinary'])('ignores %s', kind => {
++  const { send, offer } = setup()
++  send(start('a', kind))
++  send(complete('a'))
++  expect(offer).not.toHaveBeenCalled()
++})
++
++it.each([{ session_id: 'different' }, { profile: 'different' }, { connectionId: 'remote' }, { replayed: true }])(
++  'rejects a start from a different route or replay: %j',
++  overrides => {
++    const { send, offer } = setup()
++    send(start('a'), overrides)
++    send(complete('a'))
++    expect(offer).not.toHaveBeenCalled()
++  }
++)
++
++it('does not accept an outstanding completion across a connection reset', () => {
++  const { send, offer, watch } = setup()
++  send(start('a'))
++  watch.reset()
++  send(complete('a'))
++  expect(offer).not.toHaveBeenCalled()
++  send(start('b'))
++  send(complete('b'))
++  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'b' }))
++})
++
++it('correlates an unstamped terminal frame by the running wire turn and execution stamp', () => {
++  const { send, offer } = setup()
++  const execution = { authority_epoch: 3, execution_generation: 9, replay_epoch: 'epoch' }
++  send(start('a'), execution)
++  send(['message.complete', { text: 'Final without a payload turn id.', status: 'complete' }], execution)
++  expect(offer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'a' }))
++})
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
+index a1d522ed473f5b269753c316e686d9f3ef8fe9cb..9cb70ad4e0301a8553b1647116b8fd7fdeaa2869 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts
+@@ -13,6 +13,7 @@ import {
+ } from '@/lib/chat-messages'
+ import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
+ import { playCompletionSound } from '@/lib/completion-sound'
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
+ import { parseErrorSurface } from '@/lib/error-surface'
+ import { executionAdmission } from '@/lib/execution-authority'
+ import { triggerHaptic } from '@/lib/haptics'
+@@ -21,6 +22,7 @@ import { clearSettledClarifyRequest } from '@/store/clarify'
+ import { setSessionCompacting } from '@/store/compaction'
+ import { refreshBackgroundProcesses } from '@/store/composer-status'
+ import { noteFreeTierTurnComplete } from '@/store/free-tier-sign-in'
++import { normalizeProfileKey } from '@/store/profile'
+ import { notify } from '@/store/notifications'
+ import { continueReplyPause, endContinuedReplyPause, markReplyPaused } from '@/store/paused-replies'
+ import { flashPetActivity, markPetUnread, setPetActivity } from '@/store/pet'
+@@ -311,6 +313,17 @@ function appendPeerUserPrompt(
+   ]
+ }
+ 
++function delegationSpeechScope(ctx: GatewayEventContext) {
++  if (!ctx.explicitSid) {
++    return null
++  }
++  return {
++    connectionId: ctx.event.connectionId ?? 'local',
++    profile: normalizeProfileKey(ctx.event.profile ?? ctx.deps.activeGatewayProfile),
++    sessionId: ctx.explicitSid
++  }
++}
++
+ /** message.start: arm the session for a new turn, unless it re-sends the current one. */
+ function handleMessageStart(ctx: GatewayEventContext): boolean {
+   const { deps, payload, sessionId, isActiveEvent } = ctx
+@@ -367,7 +380,7 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+     console.debug('[turn-accept-latency]', { sessionId, ms: Date.now() - seededAt })
+   }
+ 
+-  updateSessionState(sessionId, state => {
++  const started = updateSessionState(sessionId, state => {
+     // If the user clicked Stop (cancelRun set interrupted=true), don't
+     // let a stale message.start from a chained turn (goal follow-up,
+     // completion drain) or an in-flight LLM response re-arm busy.
+@@ -427,6 +440,11 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
+     }
+   })
+ 
++  const scope = delegationSpeechScope(ctx)
++  if (scope && !started.interrupted) {
++    noteDelegationSpeechEvent(scope, ctx.event, turnId)
++  }
++
+   if (isActiveEvent) {
+     // Belt-and-suspenders mirror of the ACTIVE session's per-session
+     // clock (the load-bearing mirror is the view-sync flush in
+@@ -629,6 +647,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+ 
+     // The view mirrors this runtime only while bound to it (settled-turns.ts).
+     noteTurnSettled(sessionId, deps.activeSessionIdRef.current === sessionId)
++    const before = deps.sessionStateByRuntimeIdRef.current.get(sessionId)
+     completeAssistantMessage(
+       sessionId,
+       finalText,
+@@ -642,6 +661,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
+       typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
+     )
+ 
++    const scope = delegationSpeechScope(ctx)
++    const turnId = typeof payload?.turn_id === 'string' ? payload.turn_id : before?.streamTurnId
++    if (scope && turnId && !before?.interrupted) {
++      noteDelegationSpeechEvent(scope, event, turnId, deps.sessionStateByRuntimeIdRef.current.get(sessionId)?.messages)
++    }
++
+     // The continuation a pause waited for has ended: sends held for it go now. Interrupted to be continued
+     // by its interrupter (session.interrupt `resume`, the first pause or another one): paused, not stopped.
+     endContinuedReplyPause(chatOf(ctx, sessionId))
+diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0082da0bff344cd5e2616a3071197da837fe614
+--- /dev/null
++++ b/apps/desktop/src/lib/delegation-replies.ts
+@@ -0,0 +1,101 @@
++import type { GatewayEvent } from '@hermes/shared'
++
++import { type ChatMessage, lastTextPartText } from '@/lib/chat-messages'
++
++export interface DelegationSpeech {
++  id: string
++  text: string
++}
++
++interface DelegationReply extends DelegationSpeech {
++  turnId: string
++}
++
++export interface DelegationSpeechScope {
++  connectionId: string
++  profile: string
++  sessionId: string
++}
++
++const routeKey = (scope: DelegationSpeechScope) => JSON.stringify([scope.connectionId, scope.profile, scope.sessionId])
++const listeners = new Map<string, Set<(event: GatewayEvent, turnId: string, messages?: ChatMessage[]) => void>>()
++
++/** Track only starts seen during this call. No history or reconnect replay is eligible. */
++export function watchDelegationReplies(scope: DelegationSpeechScope, offer: (reply: DelegationReply) => void) {
++  const key = routeKey(scope)
++  let turn: { id: string; start: GatewayEvent } | null = null
++  const receive = (event: GatewayEvent, turnId: string, messages?: ChatMessage[]) => {
++    if (event.type === 'message.start') {
++      const kind = (event.payload as { display_kind?: string } | undefined)?.display_kind
++      turn = !event.replayed && turnId && kind === 'async_delegation_complete' ? { id: turnId, start: event } : null
++      return
++    }
++
++    if (
++      !turn ||
++      turn.id !== turnId ||
++      event.replay_epoch !== turn.start.replay_epoch ||
++      event.replayEpoch !== turn.start.replayEpoch ||
++      event.authority_epoch !== turn.start.authority_epoch ||
++      event.execution_generation !== turn.start.execution_generation ||
++      (event.seq !== undefined && turn.start.seq !== undefined && event.seq <= turn.start.seq)
++    ) {
++      return
++    }
++    turn = null
++    const payload = event.payload as { status?: string; text?: unknown; rendered?: unknown } | undefined
++    const final = payload?.text || payload?.rendered
++    if (event.replayed || payload?.status !== 'complete' || typeof final !== 'string' || !final.trim() || !messages) {
++      return
++    }
++
++    const card = messages.findLastIndex(
++      message => message.messageUid === turnId && message.asyncResultKind === 'delegation'
++    )
++    if (card < 0) {
++      return
++    }
++    // The committed transcript, not the card's raw text or any interim segment.
++    const reply = messages.at(-1)
++    if (
++      messages.length - 1 <= card ||
++      reply?.role !== 'assistant' ||
++      reply.hidden ||
++      reply.pending ||
++      reply.interim ||
++      reply.error ||
++      reply.interrupted
++    ) {
++      return
++    }
++    const text = lastTextPartText(reply).trim()
++    if (text) {
++      offer({ id: reply.id, text, turnId })
++    }
++  }
++  const watchers = listeners.get(key) ?? new Set<typeof receive>()
++  watchers.add(receive)
++  listeners.set(key, watchers)
++  return {
++    reset: () => {
++      turn = null
++    },
++    stop: () => {
++      turn = null
++      watchers.delete(receive)
++      if (!watchers.size) {
++        listeners.delete(key)
++      }
++    }
++  }
++}
++
++/** From the authoritative message stream after its normal routing and visibility checks. */
++export function noteDelegationSpeechEvent(
++  scope: DelegationSpeechScope,
++  event: GatewayEvent,
++  turnId: string,
++  messages?: ChatMessage[]
++) {
++  listeners.get(routeKey(scope))?.forEach(receive => receive(event, turnId, messages))
++}
+diff --git a/apps/desktop/src/lib/gemini-live.ts b/apps/desktop/src/lib/gemini-live.ts
+index 2735c9b6d53af2afde30e0f12a194ab7c329ec11..ca26723af953db2b7cca72e1a32d594c581409af 100644
+--- a/apps/desktop/src/lib/gemini-live.ts
++++ b/apps/desktop/src/lib/gemini-live.ts
+@@ -1384,6 +1384,12 @@ export class GeminiLiveSession implements VoiceLiveTransport {
+     }
+   }
+ 
++  delegationSpeechReady(): boolean {
++    return !this.turnOpen && !this.userSpeaking && this.playing.size === 0 &&
++      this.pendingNotices.length === 0 &&
++      (!this.noticeReplyPending || Date.now() - this.relayedAt >= NOTICE_REPLY_START_MAX_MS)
++  }
++
+   /** A result Gemini says aloud, word for word, once there is a quiet moment. */
+   speak(_delegationId: null | string, content: string): void {
+     const chunks = chunkForCommentary(content)
+diff --git a/apps/desktop/src/lib/realtime-socket-live.ts b/apps/desktop/src/lib/realtime-socket-live.ts
+index e4eb248c7d691cc336fa2a3ba9f31d2e6f92628c..e2d2d222802f147d4c8de894831cb857a9e9a39f 100644
+--- a/apps/desktop/src/lib/realtime-socket-live.ts
++++ b/apps/desktop/src/lib/realtime-socket-live.ts
+@@ -133,6 +133,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+   private finalized = false
+   private configured = false
+   private muted = false
++  private dropRelayedAudio = false
+   private startedAt = 0
+   private greeting = ''
+   private transcript: LiveTranscriptFragment[] = []
+@@ -561,6 +562,9 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+   }
+ 
+   private onAudio(event: RealtimeServerEvent): void {
++    if (this.dropRelayedAudio && this.turns.relayed(event.response_id)) {
++      return
++    }
+     const audio = event.delta ?? event.audio ?? ''
+ 
+     if (event.item_id && audio) {
+@@ -582,12 +586,23 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
+   }
+ 
+   /** Hermes' reply, spoken word for word as it streams. */
++  delegationSpeechReady(): boolean {
++    return this.turns.canStartTurn()
++  }
++
+   speak(_delegationId: null | string, content: string): void {
++    this.dropRelayedAudio = false
+     for (const chunk of chunkForCommentary(content)) {
+       this.turns.speak(chunk, true)
+     }
+   }
+ 
++  cancelDelegationSpeech(): void {
++    this.dropRelayedAudio = true
++    this.turns.dropRelayed()
++    this.playback.flush()
++  }
++
+   dropQueuedSpeech(): void {
+     this.turns.dropRelayed()
+   }
+diff --git a/apps/desktop/src/lib/realtime-socket-turns.ts b/apps/desktop/src/lib/realtime-socket-turns.ts
+index 021d072add171ad3b11f6c7721c1a347460ca3ed..13de9757f2071f4a91d6cfd7be4662f364a5edeb 100644
+--- a/apps/desktop/src/lib/realtime-socket-turns.ts
++++ b/apps/desktop/src/lib/realtime-socket-turns.ts
+@@ -245,7 +245,7 @@ export class ResponseTurns {
+   }
+ 
+   /** Whether a turn of ours may start now: the slot is free and the user neither talks nor awaits an answer. */
+-  private canStartTurn(): boolean {
++  canStartTurn(): boolean {
+     return this.slot === 'free' && !this.userSpeaking && this.userTurn === 'idle'
+   }
+ 
+diff --git a/apps/desktop/src/lib/voice-live-commentary.ts b/apps/desktop/src/lib/voice-live-commentary.ts
+index 84a3c01012d05612dd766f0bd44c44cfb8ca3a11..eb1736297087eea86d9f8dc1bb8f440289a90386 100644
+--- a/apps/desktop/src/lib/voice-live-commentary.ts
++++ b/apps/desktop/src/lib/voice-live-commentary.ts
+@@ -48,6 +48,10 @@ export class LiveCommentaryQueue {
+     private readonly onStarted?: (ids: number[]) => void
+   ) {}
+ 
++  get idle(): boolean {
++    return this.reading === null && this.queue.length === 0
++  }
++
+   /** Hand `content` to the voice now, or once it has finished the reading it is voicing. Returns
+    *  the hand-off's id, which `onStarted` / `onAbandoned` report it by. */
+   say(delegationId: null | string, content: string): number {
+diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
+index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..21f31140ec0b33aaa13cc347a56e5383baf2b6f7 100644
+--- a/apps/desktop/src/lib/voice-live.ts
++++ b/apps/desktop/src/lib/voice-live.ts
+@@ -214,6 +214,9 @@ export interface VoiceLiveTransport {
+   /** Returns the hand-off's id when the transport reports its readings (`onSpeechHeard` /
+    *  `onSpeechUnheard`); without one the hand-off counts as heard. */
+   speak(delegationId: null | string, content: string): number | void
++  /** No queued or starting output that has yet to raise the audio meter. */
++  delegationSpeechReady?(): boolean
++  cancelDelegationSpeech?(): void
+   /** Say one short "still working" line now, from the latest status note (null: none yet). */
+   progress(delegationId: null | string, note: null | string): void
+   /** The start of a long answer was spoken: close it in a sentence or two and point to the chat. */
+@@ -572,6 +575,8 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+   private audioContext: null | AudioContext = null
+   private lastSpeaking = false
+   private micMuted = false
++  private suppressDelegationSpeech = false
++  private inputSpeechAt = 0
+   /** Reads the user talking over the voice off an uncancelled twin of the mic (voice-talk-over). */
+   private talkOverTap: null | TalkOverTap = null
+   /** The voice muted in place (locally: GPT-Live's own cut still truncates its reply) the moment
+@@ -580,7 +585,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+    *  words GPT-Live kept talking through (a backchannel). */
+   private readonly talkOver = new TalkOverHold(silenced => {
+     // Hung up: the voice stays silent whatever the hold says.
+-    this.audio.muted = silenced || this.hangingUp
++    this.audio.muted = silenced || this.hangingUp || this.suppressDelegationSpeech
+   })
+   /** The user hung up: terminal for media. Set before any release starts; every unmute path and
+    *  every late capture checks it. */
+@@ -712,6 +717,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+     this.handlers.onMicStream?.(microphone)
+     const tapIO = {
+       muted: () => this.micMuted,
++      onQuietFloorInput: () => { this.inputSpeechAt = Date.now() },
+       onTalkOver: () => {
+         if (!this.hangingUp && !this.finalized) {
+           this.talkOver.heard()
+@@ -849,6 +855,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+ 
+         // The reply the user talked over was cut (or ended): what comes next is heard.
+         if (!speaking) {
++          if (this.suppressDelegationSpeech && this.commentary.idle) {
++            this.suppressDelegationSpeech = false
++            this.audio.muted = this.hangingUp || this.talkOver.silenced
++          }
+           this.talkOver.release()
+         }
+       }, 100)
+@@ -1006,6 +1016,18 @@ export class VoiceLiveSession implements VoiceLiveTransport {
+ 
+   /** A result the voice should say aloud (GPT-Live is trained to paraphrase it; the persona's
+    *  result policy asks for it as given): what it says next is that result. */
++  delegationSpeechReady(): boolean {
++    return this.commentary.idle && !this.suppressDelegationSpeech && Date.now() - this.inputSpeechAt >= 900
++  }
++
++  cancelDelegationSpeech(): void {
++    if (!this.commentary.idle) {
++      this.suppressDelegationSpeech = true
++      this.audio.muted = true
++      this.commentary.clear()
++    }
++  }
++
+   speak(delegationId: null | string, content: string): number {
+     return this.commentary.say(delegationId, content)
+   }
+diff --git a/apps/desktop/src/lib/voice-talk-over.ts b/apps/desktop/src/lib/voice-talk-over.ts
+index 7ad37ecea137db0564e229e2df15c70ce13a328f..eeab00c17f49ac0065ecd65ba96eb8bafe437c67 100644
+--- a/apps/desktop/src/lib/voice-talk-over.ts
++++ b/apps/desktop/src/lib/voice-talk-over.ts
+@@ -197,6 +197,8 @@ export interface TalkOverTapIO {
+   voiceAudible: () => boolean
+   /** ~200 ms of the user talking over the audible voice, read off the uncancelled twin. */
+   onTalkOver: () => void
++  /** Optional activity gate for a proactive voice message; audio is never retained. */
++  onQuietFloorInput?: () => void
+   /** The user muted the call: both captures read as silence, which is not "no echo". */
+   muted: () => boolean
+ }
+@@ -213,14 +215,17 @@ export async function openTalkOverTap(stream: MediaStream, io: TalkOverTapIO): P
+ 
+   const twin = await openUncancelled()
+ 
+-  if (!twin) {
++  if (!twin && !io.onQuietFloorInput) {
+     return null
+   }
+ 
+   let context: AudioContext | null = null
+ 
+   const frames = {
+-    onFrame: (_frame: Float32Array, talk: TalkFrame) => {
++    onFrame: (frame: Float32Array, talk: TalkFrame) => {
++      if (io.onQuietFloorInput && !io.voiceAudible() && rms(frame) >= SPEECH_RMS) {
++        io.onQuietFloorInput()
++      }
+       if (talk.talkOver) {
+         io.onTalkOver()
+       }
+@@ -230,12 +235,12 @@ export async function openTalkOverTap(stream: MediaStream, io: TalkOverTapIO): P
+ 
+   const release = () => {
+     void context?.close().catch(() => undefined)
+-    twin.getTracks().forEach(track => track.stop())
++    twin?.getTracks().forEach(track => track.stop())
+   }
+ 
+   try {
+     context = openTapContext()
+-    const node = cutMicFrames(context, TAP_RATE, [stream, twin], frames, io.muted)
++    const node = cutMicFrames(context, TAP_RATE, twin ? [stream, twin] : [stream], frames, io.muted)
+ 
+     return {
+       close: () => {
