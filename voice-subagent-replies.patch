@@ -692,10 +692,10 @@ index 0000000000000000000000000000000000000000..a1ce017d69e9a252d9bdc8bafb8aeb86
 +}
 diff --git a/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx b/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2ff408815
+index 0000000000000000000000000000000000000000..4b37dd120cd8897fb13d1749c70b1a2174335c63
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,355 @@
 +// @vitest-environment jsdom
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -765,8 +765,8 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +  vi.useRealTimers()
 +})
 +
-+async function call() {
-+  const stream = renderMessageStream(scope.sessionId)
++async function call(owner = scope) {
++  const stream = renderMessageStream(owner.sessionId, { activeGatewayProfile: owner.profile })
 +  let seq = 0
 +  let generation = 0
 +  let ordinary: null | { bubbles: { correction: number; id: string; text: string }[]; corrections: number; id: string; pending: boolean; text: string } = null
@@ -777,20 +777,20 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +      consumePendingResponse: () => { ordinary = null }, onSubmit: submit, pendingResponse: () => ordinary, seedHistory: () => []
 +    })
 +    useDelegationReplyQueue({
-+      active: true, engine: 'gpt-live', muted: live.muted, scope: { ...scope, sessionId }, ownerHeld: () => true,
++      active: true, engine: 'gpt-live', muted: live.muted, scope: { ...owner, sessionId }, ownerHeld: () => true,
 +      liveConnection: live.delegationReplyConnection, ready: live.delegationReplyReady, play: live.playDelegationReply
 +    })
 +    return live
-+  }, { initialProps: { blocked: false, sessionId: scope.sessionId } })
++  }, { initialProps: { blocked: false, sessionId: owner.sessionId } })
 +  await act(async () => { await hook.result.current.start() })
 +  act(() => push({ type: 'session.started', session: { id: 'fixture' } }))
 +  expect(hook.result.current.delegationReplyConnection()).not.toBeNull()
-+  function turn(delegation: boolean, text = final) {
++  function turn(delegation: boolean, text = final, wireRoute = owner) {
 +    const n = ++generation
 +    const wire = `wire-${n}`
 +    const admission = `admission-${n}`
 +    const frame = ([type, payload]: GatewayFrame) => stream.handleEvent({
-+      type, payload, session_id: scope.sessionId, connectionId: scope.connectionId, profile: scope.profile,
++      type, payload, session_id: wireRoute.sessionId, connectionId: wireRoute.connectionId, profile: wireRoute.profile,
 +      authority_epoch: 1, execution_generation: n, admission_id: admission, replay_epoch: 'fixture', seq: ++seq
 +    })
 +    act(() => {
@@ -801,10 +801,10 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +      frame(['message.complete', { status: 'complete', admission_id: admission, text,
 +        persisted_turn: { complete: true, final_assistant_row_id: 100 + n } }])
 +    })
-+    expect(stream.state().messages.some(m => m.rowId === 100 + n && !m.pending)).toBe(true)
++    expect(stream.state(wireRoute.sessionId).messages.some(m => m.rowId === 100 + n && !m.pending)).toBe(true)
 +  }
 +  return {
-+    hook, turn, submit, sync: (blocked = false, sessionId = scope.sessionId) => hook.rerender({ blocked, sessionId }),
++    hook, turn, submit, sync: (blocked = false, sessionId = owner.sessionId) => hook.rerender({ blocked, sessionId }),
 +    setOrdinary: (text: string) => {
 +      ordinary = { bubbles: [{ correction: 0, id: 'ordinary-visible', text }], corrections: 0, id: 'ordinary-visible', pending: false, text }
 +    }
@@ -867,7 +867,7 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +  expect(h.hook.result.current.delegationReplyReady()).toBe(true)
 +})
 +
-+it.each(['late-voice', 'user', 'mute', 'hangup', 'chat', 'socket', 'call'] as const)('drops a pending retry on %s', async cause => {
++it.each(['late-voice', 'user', 'hangup', 'chat', 'socket', 'call'] as const)('drops a pending retry on %s', async cause => {
 +  history.replaceState(null, '', '/?voiceTrace=1')
 +  installVoiceReplyTrace()
 +  const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
@@ -881,7 +881,6 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +  expect(panel.querySelector('pre')!.textContent).toContain('gpt-retry-queued')
 +  if (cause === 'late-voice') heard()
 +  if (cause === 'user') act(() => push({ type: 'session.input_transcript.delta', delta: 'Synthetic new request.' }))
-+  if (cause === 'mute') act(() => h.hook.result.current.toggleMute())
 +  if (cause === 'hangup') await act(async () => { await h.hook.result.current.end() })
 +  if (cause === 'chat') h.sync(true, 'different-chat')
 +  if (cause === 'socket') act(() => { route.socket = { onState: () => () => {} }; noteGatewaySocketState() })
@@ -990,6 +989,54 @@ index 0000000000000000000000000000000000000000..e1c54ef5854ac5a960b35203703b0ab2
 +  expect(appends().at(-1)?.content).toBe('Fresh synthetic notice.')
 +})
 +
++it('rebinds exact session and isolates named remote profile on the same live peer', async () => {
++  const original = { connectionId: 'fixture-remote', profile: 'fixture-profile', sessionId: 'fixture-runtime' }
++  const next = { ...original, sessionId: 'fixture-rebound' }
++  history.replaceState(null, '', '/?voiceTrace=1')
++  installVoiceReplyTrace()
++  const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
++  panel.open = true
++  const h = await call(original)
++  h.turn(true, 'Matching notice.', original)
++  await tick(900)
++  expect(appends().map(frame => frame.content)).toEqual(['Matching notice.'])
++  heard()
++  h.sync(false, next.sessionId)
++  h.turn(true, 'Old chat notice.', original)
++  await tick(1_200)
++  expect(appends()).toHaveLength(1)
++  h.turn(true, 'New chat notice.', next)
++  await tick(1_900)
++  expect(appends().map(frame => frame.content)).toEqual(['Matching notice.', 'New chat notice.'])
++  expect(rtcStarts).toBe(1)
++  expect(panel.querySelector('pre')!.textContent).toMatch(/queue-cleanup-session[\s\S]*route-no-watcher-call-active/)
++})
++
++it('keeps watching and retries once across live microphone mute', async () => {
++  history.replaceState(null, '', '/?voiceTrace=1')
++  installVoiceReplyTrace()
++  const panel = document.querySelector<HTMLDetailsElement>('[aria-label="Local voice trace"]')!
++  panel.open = true
++  const h = await call()
++  act(() => h.hook.result.current.toggleMute())
++  h.turn(true, 'Muted synthetic notice.')
++  h.sync()
++  await tick(900)
++  expect(appends().map(frame => frame.content), panel.querySelector('pre')!.textContent!).toEqual(['Muted synthetic notice.'])
++  h.sync(true)
++  await tick(2_600)
++  act(() => h.hook.result.current.toggleMute())
++  act(() => h.hook.result.current.toggleMute())
++  h.sync()
++  await tick(1_000)
++  expect(appends().map(frame => frame.content)).toEqual(['Muted synthetic notice.', 'Muted synthetic notice.'])
++  heard()
++  act(() => h.hook.result.current.toggleMute())
++  await tick(7_000)
++  expect(appends()).toHaveLength(2)
++  expect(navigator.locks.request).toHaveBeenCalledTimes(1)
++})
++
 +it('keeps a blocked floor ineligible for 90 seconds without taking a claim, then admits a fresh final', async () => {
 +  const h = await call()
 +  h.turn(true)
@@ -1079,7 +1126,7 @@ index 4519407080baa9ae106ed8ae130ed8cc105f3970..0f8b307a5088810029dcaa2479e34c27
  
  vi.mock('@/store/notifications', () => ({
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
-index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895ed04cf0b2 100644
+index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..33824c88dd12374c9a59ba26eef4555ef5fe328c 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts
 @@ -28,6 +28,7 @@ import { $voiceConversationStartRequest, isFreshDraftScope, takeVoiceConversatio
@@ -1098,7 +1145,7 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895e
  import { useVoiceConversation } from './use-voice-conversation'
  import { useVoiceLiveConversation } from './use-voice-live-conversation'
  import { chatLiveHistory } from './use-voice-live-prewarm'
-@@ -658,6 +660,22 @@ export function useComposerVoice({
+@@ -658,6 +660,23 @@ export function useComposerVoice({
      wordsStore: chainedConversation.liveTranscript
    }
    const conversation = liveEngineActive ? liveConversation : chainedView
@@ -1114,6 +1161,7 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895e
 +      profile: normalizeProfileKey(callPin.resolved.profile),
 +      sessionId
 +    } : null,
++    ownerPin: callPin,
 +    ownerHeld: () => Boolean(callPin && callOwnerRef.current === callPin && voiceOwnerPinHeld(voiceActionHost, callPin)),
 +    ready: conversation.delegationReplyReady,
 +    play: conversation.playDelegationReply
@@ -1123,10 +1171,10 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..279e80fffb4f9fa442ce0d33cdd2895e
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..275decaee66a6a457729a9ede57efed7ff738b10
+index 0000000000000000000000000000000000000000..bec9f8dd4540fe405a9a544bd6afedb6d65b0f86
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,258 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +
@@ -1345,7 +1393,8 @@ index 0000000000000000000000000000000000000000..275decaee66a6a457729a9ede57efed7
 +  }
 +  h.setQuiet(true)
 +  await tick()
-+  expect(h.play).not.toHaveBeenCalled()
++  if (why === 'mute' && engine !== null) expect(h.play).toHaveBeenCalledTimes(1)
++  else expect(h.play).not.toHaveBeenCalled()
 +})
 +
 +it('uses the shared speech claim so two eligible windows never both play', async () => {
@@ -1386,13 +1435,13 @@ index 0000000000000000000000000000000000000000..275decaee66a6a457729a9ede57efed7
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad020d4d94
+index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57dc631140b
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,186 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
-+import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, type GptRetryDrop, watchDelegationReplies } from '@/lib/delegation-replies'
++import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, type GptRetryDrop, trackDelegationCall, watchDelegationReplies } from '@/lib/delegation-replies'
 +import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
 +import { gatewayRouteState } from '@/store/gateway'
 +import { $gatewaySocketStates } from '@/store/gateway-socket-states'
@@ -1405,6 +1454,7 @@ index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad
 +  muted: boolean
 +  scope: DelegationSpeechScope | null
 +  ownerHeld: () => boolean
++  ownerPin?: object | null
 +  ready: () => boolean
 +  play: (reply: DelegationSpeech) => boolean
 +}
@@ -1420,14 +1470,17 @@ index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad
 +export function useDelegationReplyQueue(options: Options) {
 +  const latest = useRef(options)
 +  latest.current = options
-+  const { active, engine, muted, scope } = options
++  const { active, engine, ownerPin, scope } = options
++  const liveEngine = engine === 'gemini-live' || engine === 'gpt-live'
++  const outputMuted = !liveEngine && options.muted
 +  const connectionId = scope?.connectionId
 +  const profile = scope?.profile
 +  const sessionId = scope?.sessionId
 +
++  useLayoutEffect(() => active ? trackDelegationCall() : undefined, [active])
++
 +  useLayoutEffect(() => {
-+    const liveEngine = engine === 'gemini-live' || engine === 'gpt-live'
-+    if (!active || (!liveEngine && engine != null) || muted || !connectionId || !profile || !sessionId) {
++    if (!active || (!liveEngine && engine != null) || outputMuted || !connectionId || !profile || !sessionId) {
 +      return
 +    }
 +
@@ -1439,8 +1492,8 @@ index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad
 +      const current = latest.current
 +      return (
 +        current.active &&
-+        !current.muted &&
-+        current.engine === engine &&
++        (liveEngine || !current.muted) &&
++        current.engine === engine && current.ownerPin === ownerPin &&
 +        current.scope?.connectionId === connectionId &&
 +        current.scope.profile === profile &&
 +        current.scope.sessionId === sessionId &&
@@ -1500,7 +1553,6 @@ index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad
 +      const received = entry.received
 +      const retryGuard = (): GptRetryDrop | null => {
 +        const current = latest.current
-+        if (current.muted) return 'gpt-retry-drop-mute'
 +        if (!live || !current.active || current.engine !== engine || current.scope?.connectionId !== connectionId ||
 +            current.scope.profile !== profile || current.scope.sessionId !== sessionId || !current.ownerHeld()) {
 +          return 'gpt-retry-drop-chat'
@@ -1559,14 +1611,19 @@ index 0000000000000000000000000000000000000000..339fd35697778be450297bd29cd058ad
 +    const offRoutes = $gatewaySocketStates.listen(bind)
 +    bind()
 +    return () => {
-+      trace('queue-route-change')
++      const current = latest.current
++      trace(!current.active ? 'queue-cleanup-ended' : current.engine !== engine ? 'queue-cleanup-engine' :
++        current.ownerPin !== ownerPin || !current.ownerHeld() || (current.scope &&
++          (current.scope.connectionId !== connectionId || current.scope.profile !== profile)) ? 'queue-cleanup-owner' :
++          current.scope?.sessionId !== sessionId ? 'queue-cleanup-session' :
++            !liveEngine && current.muted ? 'queue-cleanup-muted' : 'queue-cleanup-ended')
 +      live = false
 +      offRoutes()
 +      offState?.()
 +      clear()
 +      watcher.stop()
 +    }
-+  }, [active, connectionId, engine, muted, profile, sessionId])
++  }, [active, connectionId, engine, liveEngine, outputMuted, ownerPin, profile, sessionId])
 +}
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
 index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296471c578c 100644
@@ -1723,7 +1780,7 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +  return { cancelDelegationReply, delegationReplyReady, end, levelStore, liveTranscript: listener.liveTranscript, muted, playDelegationReply, start, status, stopTurn, toggleMute }
  }
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
-index 4bc3655feb2dedbf654819d537406ca8cd19d08f..730f51e494cbb15bfa98beec4038b8dded72d71b 100644
+index 4bc3655feb2dedbf654819d537406ca8cd19d08f..b44b67c1fc3ee90632adee528c1b6424a5775f80 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts
 @@ -8,6 +8,16 @@ import { $notifications, clearNotifications } from '@/store/notifications'
@@ -1931,10 +1988,10 @@ index 4bc3655feb2dedbf654819d537406ca8cd19d08f..730f51e494cbb15bfa98beec4038b8dd
 +    act(() => h.onUserSpeaking?.(false))
 +    act(() => h.onSpeakingChange?.(false))
 +    act(() => vi.advanceTimersByTime(2_000))
-+    expect(play()).toBe(false)
++    expect(play()).toBe(true) // Live mic mute is not speaker mute.
 +    await act(async () => { await hook.result.current.end() })
 +    expect(play()).toBe(false)
-+    expect(session.speak).toHaveBeenCalledTimes(1)
++    expect(session.speak).toHaveBeenCalledTimes(2)
 +  })
 +})
 +
@@ -1942,7 +1999,7 @@ index 4bc3655feb2dedbf654819d537406ca8cd19d08f..730f51e494cbb15bfa98beec4038b8dd
    beforeEach(resetToasts)
    afterEach(cleanup)
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
-index d33e00352e21b89d1861bfcf56e433bc78e43320..10e89ea9e5418b8b828613281bce2638760a6d9d 100644
+index d33e00352e21b89d1861bfcf56e433bc78e43320..ae10f0f121d2f555140e55f5d64846db0e984aa6 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts
 @@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
@@ -2034,28 +2091,14 @@ index d33e00352e21b89d1861bfcf56e433bc78e43320..10e89ea9e5418b8b828613281bce2638
      handOffs,
      ledger,
      levelStore,
-@@ -1616,11 +1631,12 @@ export function useVoiceLiveConversation({
-   const toggleMute = useCallback(() => {
-     setMuted(value => {
-       const next = !value
-+      if (next) gptRetry.drop('gpt-retry-drop-mute')
-       sessionRef.current?.setMuted(next)
- 
-       return next
-     })
--  }, [])
-+  }, [gptRetry])
- 
-   /** No explicit turn boundary in full duplex; a nudge tells the voice to answer now. */
-   const stopTurn = useCallback(() => {
-@@ -1666,8 +1682,51 @@ export function useVoiceLiveConversation({
+@@ -1666,8 +1681,51 @@ export function useVoiceLiveConversation({
      [micFeed, spokenLines]
    )
  
 +  const delegationReplyConnection = () => enabledRef.current ? sessionRef.current?.replyConnection ?? null : null
 +  const lastTraceFloor = useRef<string | undefined>(undefined)
 +  const delegationReplyReady = () => {
-+    const reason = gptRetry.pending ? 'gpt-retry-floor-reserved' : muted ? 'live-floor-muted' : !delegationReplyConnection() ? 'live-floor-no-provider' :
++    const reason = gptRetry.pending ? 'gpt-retry-floor-reserved' : !delegationReplyConnection() ? 'live-floor-no-provider' :
 +      !sessionRef.current?.replyFloorReady ? 'live-floor-provider-busy' : busyRef.current ? 'live-floor-chat-busy' :
 +        delegationRef.current !== null ? 'live-floor-ordinary-active' : startingRef.current ? 'live-floor-starting' :
 +          !floorRef.current.free(Date.now()) ? 'live-floor-not-quiet' : 'live-floor-ready'
@@ -2564,10 +2607,10 @@ index 1264a49061955047a1345895dfbe35f12f1a9bbb..e657619276c2d13989a473e20fbbabe9
    /** Every send a batched prompt row holds (`display_metadata.submission_ids`, `submissionId` among
 diff --git a/apps/desktop/src/lib/delegation-replies.ts b/apps/desktop/src/lib/delegation-replies.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec95d7cfaa9b5b24a7c004b2d43d6e43f9f175ef
+index 0000000000000000000000000000000000000000..ccb17260aa37eb71967b5c57804d3d427461c676
 --- /dev/null
 +++ b/apps/desktop/src/lib/delegation-replies.ts
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,156 @@
 +import type { GatewayEvent } from '@hermes/shared'
 +
 +import { type ChatMessage, lastTextPartText } from '@/lib/chat-messages'
@@ -2575,7 +2618,7 @@ index 0000000000000000000000000000000000000000..ec95d7cfaa9b5b24a7c004b2d43d6e43
 +import { voiceReplyTrace as trace } from '@/lib/voice-reply-trace'
 +
 +export type GptRetryDrop =
-+  | 'gpt-retry-drop-voice' | 'gpt-retry-drop-user' | 'gpt-retry-drop-mute' | 'gpt-retry-drop-hangup'
++  | 'gpt-retry-drop-voice' | 'gpt-retry-drop-user' | 'gpt-retry-drop-hangup'
 +  | 'gpt-retry-drop-chat' | 'gpt-retry-drop-socket' | 'gpt-retry-drop-call' | 'gpt-retry-drop-expired'
 +
 +export interface DelegationSpeech {
@@ -2633,6 +2676,13 @@ index 0000000000000000000000000000000000000000..ec95d7cfaa9b5b24a7c004b2d43d6e43
 +}
 +
 +const routeKey = (scope: DelegationSpeechScope) => JSON.stringify([scope.connectionId, scope.profile, scope.sessionId])
++let activeCalls = 0
++
++export function trackDelegationCall(): () => void {
++  activeCalls++
++  return () => { activeCalls-- }
++}
++
 +const listeners = new Map<string, Set<(event: GatewayEvent, turnId: string, messages?: ChatMessage[]) => void>>()
 +
 +/** Track only starts seen during this call. No history or reconnect replay is eligible. */
@@ -2714,11 +2764,11 @@ index 0000000000000000000000000000000000000000..ec95d7cfaa9b5b24a7c004b2d43d6e43
 +  messages?: ChatMessage[]
 +) {
 +  const route = listeners.get(routeKey(scope))
-+  if (!route) trace('route-no-watcher')
++  if (!route) trace(activeCalls ? 'route-no-watcher-call-active' : 'route-no-watcher-no-call')
 +  route?.forEach(receive => receive(event, turnId, messages))
 +}
 diff --git a/apps/desktop/src/lib/gemini-live.test.ts b/apps/desktop/src/lib/gemini-live.test.ts
-index 9fb077b036b39033e4b2d4f186234571cc46eb2f..1bfa69822058ba885aea673746f18f3e802b268e 100644
+index 9fb077b036b39033e4b2d4f186234571cc46eb2f..d8234fc1b5c932036d69a9d7cc854e48447f380f 100644
 --- a/apps/desktop/src/lib/gemini-live.test.ts
 +++ b/apps/desktop/src/lib/gemini-live.test.ts
 @@ -5,6 +5,7 @@ import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
@@ -2729,7 +2779,7 @@ index 9fb077b036b39033e4b2d4f186234571cc46eb2f..1bfa69822058ba885aea673746f18f3e
  import { float32ToPcm16, resampleLinear } from './live-pcm'
  import type { VoiceLiveHandlers } from './voice-live'
  
-@@ -306,6 +307,54 @@ describe('GeminiLiveSession', () => {
+@@ -306,6 +307,65 @@ describe('GeminiLiveSession', () => {
      session.close()
    })
  
@@ -2755,6 +2805,17 @@ index 9fb077b036b39033e4b2d4f186234571cc46eb2f..1bfa69822058ba885aea673746f18f3e
 +      history.replaceState(null, '', '/')
 +      vi.useRealTimers()
 +    }
++  })
++
++  it.each(['ordinary-1', null])('still sends %s reply on the real Gemini client with the mic muted', async id => {
++    vi.useFakeTimers()
++    const { session, ws } = await startLiveSession()
++    try {
++      session.setMuted(true)
++      session.speak(id, 'Synthetic muted result.')
++      await vi.advanceTimersByTimeAsync(1_000)
++      expect(ws.parsedSent()).toContainEqual({ realtimeInput: { text: '[Task result] Synthetic muted result.' } })
++    } finally { session.close() }
 +  })
 +
 +  it.each(['ordinary-1', null])('holds a later ordinary result for %s during a stall and sends it on recovery', async firstId => {
@@ -2784,7 +2845,7 @@ index 9fb077b036b39033e4b2d4f186234571cc46eb2f..1bfa69822058ba885aea673746f18f3e
    // sign2-05: Hermes' Paris answer finished as the user said "swap Paris for Rome"; it waited behind
    // Gemini's steer turn, the steer replaced the request, and the stale answer was still read (with
    // an invented "I've updated it to Rome").
-@@ -971,4 +1020,4 @@ describe('Gemini Live audio helpers', () => {
+@@ -971,4 +1031,4 @@ describe('Gemini Live audio helpers', () => {
  
      expect(Array.from(pcm)).toEqual([-32768, -32768, 0, 32767, 32767])
    })
@@ -3257,7 +3318,7 @@ index 0000000000000000000000000000000000000000..27781a22b076d33f0e6d626b53639bd1
 +})
 \ No newline at end of file
 diff --git a/apps/desktop/src/lib/voice-live.ts b/apps/desktop/src/lib/voice-live.ts
-index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..509bbb9431c6f0be9c5ca71059c5efa90a012920 100644
+index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..58895db20941082b009a712570398e32af51b5fc 100644
 --- a/apps/desktop/src/lib/voice-live.ts
 +++ b/apps/desktop/src/lib/voice-live.ts
 @@ -9,10 +9,11 @@ import {
@@ -3319,7 +3380,7 @@ index f2b1dfea509cd571e1633ab7eba2cc4eb34b145b..509bbb9431c6f0be9c5ca71059c5efa9
    }
  
 +  get replyConnection(): RTCDataChannel | null {
-+    return this.connected && !this.hangingUp && !this.micMuted ? this.events : null
++    return this.connected && !this.hangingUp ? this.events : null
 +  }
 +
 +  get replyFloorReady(): boolean {
@@ -3468,20 +3529,21 @@ index 0000000000000000000000000000000000000000..2a5932c865881c0c4e681ddcb0702402
 +})
 diff --git a/apps/desktop/src/lib/voice-reply-trace.ts b/apps/desktop/src/lib/voice-reply-trace.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8586c2e7f87857e71c59258abe12e367e04f985b
+index 0000000000000000000000000000000000000000..05ade14ce0ce5e63c019f5800a59a47427d5d150
 --- /dev/null
 +++ b/apps/desktop/src/lib/voice-reply-trace.ts
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +// Opt-in staging diagnostic: tab memory only. Never accept payloads, IDs or arbitrary metadata.
 +const marks = new Set([
 +  'stream-delegation-start', 'stream-start-unscoped', 'stream-start-interrupted', 'stream-final-rejected',
-+  'route-no-watcher', 'watch-start', 'watch-replayed-start', 'watch-start-replaced', 'watch-no-start',
++  'route-no-watcher-call-active', 'route-no-watcher-no-call', 'watch-start', 'watch-replayed-start', 'watch-start-replaced', 'watch-no-start',
 +  'watch-stamp-mismatch', 'watch-terminal-rejected', 'watch-no-committed-row', 'watch-empty-row', 'watch-offer',
-+  'queue-active', 'queue-route-change', 'queue-socket-change', 'queue-socket-not-open', 'queue-cleared',
++  'queue-active', 'queue-cleanup-muted', 'queue-cleanup-session', 'queue-cleanup-owner',
++  'queue-cleanup-engine', 'queue-cleanup-ended', 'queue-socket-change', 'queue-socket-not-open', 'queue-cleared',
 +  'queue-not-owner', 'queue-duplicate', 'queue-no-provider', 'queue-enqueued', 'queue-expired',
 +  'queue-provider-replaced', 'queue-hold-owner', 'queue-hold-floor', 'queue-play-deferred',
 +  'claim-request', 'claim-owned', 'claim-denied', 'claim-no-locks', 'claim-existing', 'claim-error', 'claim-stale',
-+  'live-floor-muted', 'live-floor-no-provider', 'live-floor-provider-busy', 'live-floor-chat-busy',
++  'live-floor-no-provider', 'live-floor-provider-busy', 'live-floor-chat-busy',
 +  'live-floor-ordinary-active', 'live-floor-starting', 'live-floor-not-quiet', 'live-floor-ready',
 +  'live-handoff', 'live-handoff-returned', 'live-handoff-threw', 'gemini-send', 'gemini-send-unavailable',
 +  'gemini-model-turn', 'gemini-first-audio-frame', 'gemini-audio-scheduled', 'gemini-audio-ended',
@@ -3491,7 +3553,7 @@ index 0000000000000000000000000000000000000000..8586c2e7f87857e71c59258abe12e367
 +  'gpt-append-sent', 'gpt-append-not-sent', 'gpt-append-threw', 'gpt-provider-ack', 'gpt-provider-error',
 +  'gpt-reading-heard', 'gpt-reading-abandoned', 'gpt-unheard-untracked', 'gpt-ordinary-retry',
 +  'gpt-retry-queued', 'gpt-retry-sent', 'gpt-retry-unheard', 'gpt-retry-drop-voice', 'gpt-retry-drop-user',
-+  'gpt-retry-drop-mute', 'gpt-retry-drop-hangup', 'gpt-retry-drop-chat', 'gpt-retry-drop-socket',
++  'gpt-retry-drop-hangup', 'gpt-retry-drop-chat', 'gpt-retry-drop-socket',
 +  'gpt-retry-drop-call', 'gpt-retry-drop-expired', 'gpt-retry-drop-commentary', 'gpt-retry-floor-reserved'
 +] as const)
 +type Mark = typeof marks extends Set<infer T> ? T : never

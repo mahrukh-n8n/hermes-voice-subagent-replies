@@ -2,7 +2,7 @@
   "version": "1.1.2",
   "commit": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
   "license": "MIT",
-  "patch_sha256": "b6c8fffee88402cc02d71a3d80b1e471154031df4c1e4198872e16674d02ce5d",
+  "patch_sha256": "bd4b9b72b82ea20e575039ee63594c20bba381efca9da53c3b2ad3cbe3e4d735",
   "files": {
     "KNOWN_ISSUES.md": {
       "before": null,
@@ -30,7 +30,7 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/gpt-live-delegation-wire.test.tsx": {
       "before": null,
-      "after": "6442f66930eca4cfb216d8f5970dad7cebf38a819be681f951fd51b531cffc03"
+      "after": "ded24ba850b5edc9e9ca04fa785b3c8913e6c79d907790498f9a7177954eaaf6"
     },
     "apps/desktop/src/app/chat/composer/hooks/live-voice-admissions.ts": {
       "before": "2cc20d09353c1c328b0d96d1c194ff20308fc3118446a98b25dde1907374ee80",
@@ -46,15 +46,15 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/use-composer-voice.ts": {
       "before": "822a3c0081e1240517356ad5e9e12aadf272df4c293615323900a9f1cce030fa",
-      "after": "3a95559acc915abeb7424ff986dc197906827c6a80db63735f4743b0b2d0913a"
+      "after": "f3afcd7cde381b395f4c205fee78eff49ffd2ae08d033f1c1deed1389a27ecc7"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx": {
       "before": null,
-      "after": "52e574f6a5eecc598e6c373c095a51df6fe9b82ffcab867fb2717bd20807257c"
+      "after": "222c8df15216fb85716edbce62ef312b1a1e367dd6c4fd676ecce0daf71c9bac"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts": {
       "before": null,
-      "after": "8ce7ac62947bc2c378f6c34819e626064a7ed1f2ddaa3b73f3ad4729b57fa7a2"
+      "after": "56d9609c50446ded04143d90cf381a9c0c6936cc7209b0b88b57a9f9afac5797"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts": {
       "before": "3ab89efcb456e4110be7741766f3dd3f371ad91227aa06d203b2291f886c6565",
@@ -62,11 +62,11 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts": {
       "before": "5fcc6744418249a711ec365d7c00f9691da18d4dd6ec77e5551ce97457775eb6",
-      "after": "e6405f7f21ea4d4018bdc2037308d9f46afe72368e42ee297796e4912b40ab92"
+      "after": "ce5eb9b1e9cbeb6883a2c0dabe2c8d7f28f2b2c5049f674a9c14c4622c07eb6b"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.ts": {
       "before": "d64fcf7c99f9da64b2cfae009bc2db3cb248c565f78f33074e2e9feb41aa61ea",
-      "after": "f8bbe92daa2ea2eb64643e3f563b1def6b75c1ccb08ac1944b0ce67791bf55d6"
+      "after": "b50c56835ef2986436da8b00ca72cb6d751a0892fafb531016fb402c0a06aa76"
     },
     "apps/desktop/src/app/session/hooks/use-message-stream/delegation-replies.test.tsx": {
       "before": null,
@@ -102,11 +102,11 @@
     },
     "apps/desktop/src/lib/delegation-replies.ts": {
       "before": null,
-      "after": "7e72a635e8c16cc66925b80d60dcc13fc8a8703a20fc153076193dee7babe7b0"
+      "after": "973fff7a97330cdce6104d9f6b5316609025992dc967afe3f0467dc95f149bb7"
     },
     "apps/desktop/src/lib/gemini-live.test.ts": {
       "before": "ab37a6cbc69c2cf74e123c72d865943a9eb07fa2a3fb76bfb17e810b7a699b51",
-      "after": "d5a6d891f7bf6707c6291d24e7d1d178a6d1164585516a65fdacc1312fb0bef1"
+      "after": "b274e26144807b55699d8100ae42def54d26dfe1ab4098960e28eff3d21dbc2e"
     },
     "apps/desktop/src/lib/gemini-live.ts": {
       "before": "7ad44d62269b3fac026c4351dfbfbb693c4d2625e0ad047fe45547c58bdf0784",
@@ -126,7 +126,7 @@
     },
     "apps/desktop/src/lib/voice-live.ts": {
       "before": "79b2bed13cc52df2304bb5ab9a8535e92659c5f8e018263c09b8844569b05f90",
-      "after": "bb2dda508755bada08ee434a4f9a1258e5548c96846518d939b152713b8c5fef"
+      "after": "95775733162829dc9f89fe129f13ca53dd5d5b6b1a3966c530a92f16341a2d41"
     },
     "apps/desktop/src/lib/voice-reply-trace.test.ts": {
       "before": null,
@@ -134,7 +134,7 @@
     },
     "apps/desktop/src/lib/voice-reply-trace.ts": {
       "before": null,
-      "after": "db74bd5611a348986443f9d0ffa6f708dc3c93b41e7b2febb5f5c4d0f84db1f0"
+      "after": "b3526677ea33b6156bff01f68d3d4cbf67264e1eb5087eb5577bbe243a658bd9"
     },
     "apps/desktop/src/lib/voice-talk-over.ts": {
       "before": "692a7883fe2ef32697618c4d8f47e5314b90eff24f46356d65d3abf444f3e167",

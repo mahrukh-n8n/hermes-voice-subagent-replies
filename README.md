@@ -8,7 +8,7 @@
 
 In supported call modes, Hermes waits for detected quiet, then hands the final reply to the call's speech path. It doesn't read the completion card or send a new Hermes prompt. The full reply remains in chat.
 
-Mute, hang-up, chat changes and reconnect discard queued updates. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. When strict arbitration is available, idle auto-read and supported calls share the same claim so both don't play the reply. Outside calls, the existing auto-read setting still applies. Manual read-aloud remains available.
+Hang-up, chat changes and reconnect discard queued updates. In GPT-Live and Gemini Live, mic mute stops your audio input but no longer cancels queued background replies or the GPT-Live retry. Chained mute behavior is unchanged. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. When strict arbitration is available, idle auto-read and supported calls share the same claim so both don't play the reply. Outside calls, the existing auto-read setting still applies. Manual read-aloud remains available.
 
 | Voice mode | Subagent reply | How |
 | --- | --- | --- |
@@ -21,11 +21,13 @@ The live model may reword the reply. An unsolicited update can coincide with the
 
 ## Background replies going unheard (GPT-Live)
 
-In a simulation, GPT-Live accepted a background reply but never started speaking. Hermes gave up after 2.5 seconds without retrying. It now resends once at the next detected quiet moment. It skips the retry if it detects voice or you speak, mute, hang up, change chat, the connection changes, or 90 seconds pass. If the first send starts speaking after the retry goes out, you may rarely hear the reply twice. There is no second retry.
+In a simulation, GPT-Live accepted a background reply but never started speaking. Hermes gave up after 2.5 seconds without retrying. It now resends once at the next detected quiet moment. It skips the retry if it detects voice, you speak, you hang up, you change chat, the connection changes, or 90 seconds pass. Mic mute does not cancel the retry. If the first send starts speaking after the retry goes out, you may rarely hear the reply twice. There is no second retry.
 
 On 30 Dec 2026, a real GPT-Live call spoke a background reply about 1.3 seconds after the first send. The trace showed no retry. The retry was verified only in simulation, and the cause of earlier silent replies is unknown.
 
-To troubleshoot, add `?voiceTrace=1` before `#` in the Webapp URL, then open **Local voice trace**. It records only event names and relative times.
+In a simulation with the GPT-Live client, mic mute previously stopped background replies but not ordinary replies. The fix was verified in simulation; this build has not been tested on a real call, and we do not know whether mute caused the earlier silent replies.
+
+To troubleshoot, add `?voiceTrace=1` before `#` in the Webapp URL, then open **Local voice trace**. It records only event names and relative times. Queue cleanup markers distinguish a call ending, an engine change, an ownership or route change, a chat change, and Chained mute.
 
 **Supported source:** Hermes Agent **1.1.2**, upstream commit `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The patch matches the Docker install stamp and the public checkout at that commit. The target's source files must also match `baseline.json` byte for byte. No settings, data or compiled assets are patched. The Hermes source in the patch is MIT-licensed; see `LICENSE`.
 
