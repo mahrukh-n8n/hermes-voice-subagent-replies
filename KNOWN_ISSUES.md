@@ -8,7 +8,7 @@ A simulated provider accepted a background reply without starting speech. Hermes
 
 On 30 Dec 2026, one real GPT-Live call played a background reply about 1.3 seconds after the first send, with no retry. The retry was verified only in simulation; the cause of earlier silent replies remains unknown. Open the Webapp with `?voiceTrace=1` before `#` and expand **Local voice trace** to see event names and relative times only. Chained and Gemini Live speech are unchanged by the retry; Realtime background replies remain text-only.
 
-In simulation, mic mute previously stopped GPT-Live background replies while ordinary replies still went through. The mute fix keeps background speech enabled in GPT-Live and Gemini Live; Chained mute behavior is unchanged. Playback of this build on a real call is unverified, and mute is not a confirmed cause of the earlier silent replies.
+In simulation, mic mute previously stopped GPT-Live background replies while ordinary replies still went through. The mute fix keeps background speech enabled in GPT-Live, Gemini Live and Chained. In Chained mode, muted background playback neither starts the recorder nor arms barge-in; ordinary reply behavior is unchanged. Muted Chained playback was verified at the speech-player and recorder boundaries in tests, not through live audio. Mic mute caused watcher cleanup in a reported Chained trace; it is not a confirmed cause of earlier GPT-Live failures.
 
 | Mode | When it happens and what you notice | What to do | Evidence |
 | --- | --- | --- | --- |

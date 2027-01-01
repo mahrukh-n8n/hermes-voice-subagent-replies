@@ -1,15 +1,30 @@
 diff --git a/KNOWN_ISSUES.md b/KNOWN_ISSUES.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..17b88b65a0da8c12aa6d97bb511a2333d20e27ce
+index 0000000000000000000000000000000000000000..ad3fc633f63148370b44b0e23188136572863ee7
 --- /dev/null
 +++ b/KNOWN_ISSUES.md
-@@ -0,0 +1,6 @@
-+# Known voice limits — GPT-Live retry overlay
+@@ -0,0 +1,21 @@
++# Known voice limits
 +
-+- GPT-Live can acknowledge a background result without starting speech. This overlay follows ordinary GPT-Live replies: after 2.5 seconds with no detected output, it tries once more at the next quiet opportunity in the original call. This is not a guarantee of playback. The first append cannot be cancelled reliably; if it starts after the second has been sent, the caller can rarely hear the result twice. The chat reply is unchanged.
-+- A late output signal, new user speech, muting, hanging up, a changed chat, a replaced socket/call, or the existing 90-second queue deadline drops the waiting retry. Speech suppression uses observed output/transcript and trusted mic activity where available; no client can act on speech it has not detected. Already accepted audio can still play after mute or interruption.
-+- Verification used the real renderer client on a fake WebRTC data channel and simulated time. Actual provider timings, resumed calls, device playback and how often late double readings occur have not been tested live.
-+- The overlay does not change the ordinary GPT-Live retry ledger, Gemini Live or Chained voice behavior. Other published b5157 voice limitations remain in effect.
++The full final reply remains in chat. Spoken updates in Gemini Live and GPT-Live use the same live model and reply path as answers you asked for.
++
++## Unheard GPT-Live background replies
++
++A simulated provider accepted a background reply without starting speech. Hermes previously gave up after 2.5 seconds. It now retries once at the next detected quiet moment. It skips the retry if it detects voice, you speak, you hang up, you change chat, the connection changes, or the reply is 90 seconds old. Mic mute does not cancel the retry. If the first send starts speaking after the retry goes out, you may rarely hear the reply twice. Playback is not guaranteed.
++
++On 30 Dec 2026, one real GPT-Live call played a background reply about 1.3 seconds after the first send, with no retry. The retry was verified only in simulation; the cause of earlier silent replies remains unknown. Open the Webapp with `?voiceTrace=1` before `#` and expand **Local voice trace** to see event names and relative times only. Chained and Gemini Live speech are unchanged by the retry; Realtime background replies remain text-only.
++
++In simulation, mic mute previously stopped GPT-Live background replies while ordinary replies still went through. The mute fix keeps background speech enabled in GPT-Live, Gemini Live and Chained. In Chained mode, muted background playback neither starts the recorder nor arms barge-in; ordinary reply behavior is unchanged. Muted Chained playback was verified at the speech-player and recorder boundaries in tests, not through live audio. Mic mute caused watcher cleanup in a reported Chained trace; it is not a confirmed cause of earlier GPT-Live failures.
++
++| Mode | When it happens and what you notice | What to do | Evidence |
++| --- | --- | --- | --- |
++| GPT-Live | You start talking just as a background reply is ready. GPT-Live can start its answer before Hermes receives the first words of your transcript. You may briefly hear both at once. This can also happen with an ordinary answer, but a background update can arrive at any time, not just after a question, so there are more chances to collide. | Keep talking to interrupt, or use chat if you don't want surprise speech. | `voice-live.ordinary-handoff.test.ts`: a simulated mic starts before any transcript. Both the ordinary and background paths send the same type of speech request in that gap. Hermes waits for observed quiet but cannot detect words before an upstream speech signal. |
++| Gemini Live | Gemini starts reading a reply but never sends its end-of-turn signal. A later answer can appear in chat while its speech waits. | Read the answer in chat. If the call stays stuck, hang up and start a new call. | `gemini-live.test.ts`: with either kind of first reply, the later ordinary answer is still held after ten simulated seconds and is sent when `turnComplete` arrives. |
++| Gemini Live and GPT-Live | The live model reads a reply in its own words. You may hear a shorter version or different wording. | Use the full reply in chat for exact wording. Switch to **Speech-to-text + Hermes voice** (Chained) on the next call if you prefer Hermes' text-to-speech path. | Both engines use their existing `speak` method. GPT-Live's source documents paraphrasing; the handoff and wire tests do not establish the provider's spoken wording. |
++| Gemini Live and GPT-Live | You interrupt before the first audio arrives. The provider may have already accepted the reply, and it can still start late. Mic mute stops input only; it does not cancel queued background speech, a GPT-Live retry, or audio already accepted by the provider. | Interrupt when speech starts, hang up, or read the reply in chat. | The handoff has no new playback or cancellation path. Existing `gemini-live` and `voice-live` tests cover interruption once the call detects it; late audible onset was not tested on a real call. |
++| Realtime (Grok / ElevenLabs) | A background reply stays in chat. An ordinary response can still hold up a later ordinary reply if the provider acknowledges it but never sends `response.done`. | Read the background reply, ask for it aloud, or use a supported engine on the next call. If ordinary speech stays stuck, start a new call. | `realtime-socket-turns.test.ts`: while an acknowledged response is active, the later ordinary reply waits and only releases at `response.done`. No background reply is given to this engine. |
++
++If a call changes chat or reconnects, or if the browser cannot prove that only one window on the same origin will speak, a waiting background update may stay text-only. A background update still waiting after 90 seconds is not played in any supported mode. Neither case stops later ordinary replies. Arbitration does not coordinate separate browser profiles, origins, or devices.
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..0d61cbdc467482c0ae0c73b5445f0a82850df9ab
@@ -87,10 +102,10 @@ index 0000000000000000000000000000000000000000..0d61cbdc467482c0ae0c73b5445f0a82
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..08d225dac12ac9192b7ece198fe0b01961be0d7c
+index 0000000000000000000000000000000000000000..d27d8667a457ecab561ca0bcf5a498ca6c734fcb
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +import { act, cleanup, renderHook } from '@testing-library/react'
 +import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 +import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
@@ -211,7 +226,7 @@ index 0000000000000000000000000000000000000000..08d225dac12ac9192b7ece198fe0b019
 +  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'current-final'}))
 +})
 +
-+it('never plays in a window muted while a browser lock is in flight', async () => {
++it('keeps the one shared claim when mic mute changes during browser lock acquisition', async () => {
 +  const lock = Promise.withResolvers<void>()
 +  const request = vi.fn(async (_: string, run: () => boolean) => { await lock.promise; return run() })
 +  Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } })
@@ -222,7 +237,8 @@ index 0000000000000000000000000000000000000000..08d225dac12ac9192b7ece198fe0b019
 +  h.mute()
 +  lock.resolve()
 +  await tick()
-+  expect(h.play).not.toHaveBeenCalled()
++  expect(h.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'muted-before-lock' }))
++  expect(request).toHaveBeenCalledOnce()
 +})
 +
 +it('cancels started playback when the bound chat changes', async () => {
@@ -274,7 +290,7 @@ index 0000000000000000000000000000000000000000..08d225dac12ac9192b7ece198fe0b019
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d2667ed4c
+index 0000000000000000000000000000000000000000..1fc808785c5ec2bc48d53233683130a783a06b19
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx
 @@ -0,0 +1,154 @@
@@ -387,7 +403,7 @@ index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d
 +  })
 +})
 +
-+it('mute cuts the chained update and unmuting does not replay it', async () => {
++it('mic mute lets the Chained update finish and unmuting does not replay it', async () => {
 +  const h = renderHook(() => useVoiceConversation(options()))
 +  await act(async () => {
 +    await h.result.current.start()
@@ -398,10 +414,10 @@ index 0000000000000000000000000000000000000000..c11f2bb859257e15c3465577fcc54a4d
 +    h.result.current.playDelegationReply(offer)
 +  })
 +  act(() => h.result.current.toggleMute())
-+  expect(audio.cut).toHaveBeenCalled()
++  expect(audio.cut).not.toHaveBeenCalled()
 +  expect(h.result.current.delegationReplyReady()).toBe(false)
 +  await act(async () => {
-+    done.resolve(false)
++    done.resolve(true)
 +  })
 +  await act(async () => {
 +    h.result.current.toggleMute()
@@ -1171,7 +1187,7 @@ index 20fca38c271fbf6a1122938dab1f08b638fd2e2c..33824c88dd12374c9a59ba26eef4555e
      if (!voiceConversationActive) {
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..bec9f8dd4540fe405a9a544bd6afedb6d65b0f86
+index 0000000000000000000000000000000000000000..bdd26142eed526def9a5712cdbdc03f1a018a5c2
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx
 @@ -0,0 +1,258 @@
@@ -1371,7 +1387,7 @@ index 0000000000000000000000000000000000000000..bec9f8dd4540fe405a9a544bd6afedb6
 +
 +it.each([null, 'gemini-live', 'gpt-live'].flatMap(engine =>
 +  ['mute', 'hang-up', 'chat switch', 'profile switch', 'reconnect'].map(why => [engine, why] as const)
-+))('%s drops a waiting reply on %s', async (engine, why) => {
++))('%s handles a waiting reply on %s', async (engine, why) => {
 +  const h = mount(engine)
 +  h.setQuiet(false)
 +  emit('private')
@@ -1393,7 +1409,7 @@ index 0000000000000000000000000000000000000000..bec9f8dd4540fe405a9a544bd6afedb6
 +  }
 +  h.setQuiet(true)
 +  await tick()
-+  if (why === 'mute' && engine !== null) expect(h.play).toHaveBeenCalledTimes(1)
++  if (why === 'mute') expect(h.play).toHaveBeenCalledTimes(1)
 +  else expect(h.play).not.toHaveBeenCalled()
 +})
 +
@@ -1435,10 +1451,10 @@ index 0000000000000000000000000000000000000000..bec9f8dd4540fe405a9a544bd6afedb6
 +})
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57dc631140b
+index 0000000000000000000000000000000000000000..1ee4d037fa1e6e963f015f52ef38621888e34e3e
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,183 @@
 +import { useLayoutEffect, useRef } from 'react'
 +
 +import { claimDelegationSpeech, type DelegationSpeech, type DelegationSpeechScope, type GptRetryDrop, trackDelegationCall, watchDelegationReplies } from '@/lib/delegation-replies'
@@ -1472,7 +1488,6 @@ index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57d
 +  latest.current = options
 +  const { active, engine, ownerPin, scope } = options
 +  const liveEngine = engine === 'gemini-live' || engine === 'gpt-live'
-+  const outputMuted = !liveEngine && options.muted
 +  const connectionId = scope?.connectionId
 +  const profile = scope?.profile
 +  const sessionId = scope?.sessionId
@@ -1480,7 +1495,7 @@ index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57d
 +  useLayoutEffect(() => active ? trackDelegationCall() : undefined, [active])
 +
 +  useLayoutEffect(() => {
-+    if (!active || (!liveEngine && engine != null) || outputMuted || !connectionId || !profile || !sessionId) {
++    if (!active || (!liveEngine && engine != null) || !connectionId || !profile || !sessionId) {
 +      return
 +    }
 +
@@ -1492,7 +1507,6 @@ index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57d
 +      const current = latest.current
 +      return (
 +        current.active &&
-+        (liveEngine || !current.muted) &&
 +        current.engine === engine && current.ownerPin === ownerPin &&
 +        current.scope?.connectionId === connectionId &&
 +        current.scope.profile === profile &&
@@ -1615,18 +1629,168 @@ index 0000000000000000000000000000000000000000..118de0a82b3da8868452484dfe26a57d
 +      trace(!current.active ? 'queue-cleanup-ended' : current.engine !== engine ? 'queue-cleanup-engine' :
 +        current.ownerPin !== ownerPin || !current.ownerHeld() || (current.scope &&
 +          (current.scope.connectionId !== connectionId || current.scope.profile !== profile)) ? 'queue-cleanup-owner' :
-+          current.scope?.sessionId !== sessionId ? 'queue-cleanup-session' :
-+            !liveEngine && current.muted ? 'queue-cleanup-muted' : 'queue-cleanup-ended')
++          current.scope?.sessionId !== sessionId ? 'queue-cleanup-session' : 'queue-cleanup-ended')
 +      live = false
 +      offRoutes()
 +      offState?.()
 +      clear()
 +      watcher.stop()
 +    }
-+  }, [active, connectionId, engine, liveEngine, outputMuted, ownerPin, profile, sessionId])
++  }, [active, connectionId, engine, liveEngine, ownerPin, profile, sessionId])
 +}
+diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.test.tsx b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.test.tsx
+index 99fb67d4abddf8de64ccc0d62c1065b0ba311aad..35a858b768635f0d1b2ac5564df003421b9a7709 100644
+--- a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.test.tsx
++++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.test.tsx
+@@ -13,6 +13,17 @@ import { VoiceSpeechFailureNotice } from '../voice-speech-failure-notice'
+ 
+ import type { MicRecording } from './use-mic-recorder'
+ import { useVoiceConversation } from './use-voice-conversation'
++import { useDelegationReplyQueue } from './use-delegation-reply-queue'
++import { noteDelegationSpeechEvent } from '@/lib/delegation-replies'
++
++const fixtureRoute = vi.hoisted(() => ({ socket: { onState: () => () => {} } }))
++vi.mock('@/store/gateway', async load => {
++  const actual = await load<typeof import('@/store/gateway')>()
++  return { ...actual, gatewayRouteState: (...args: Parameters<typeof actual.gatewayRouteState>) =>
++    ({ ...actual.gatewayRouteState(...args), gateway: fixtureRoute.socket, open: true }) }
++})
++
++const delegationScope = { connectionId: 'local', profile: 'default', sessionId: 'fixture-chat' }
+ 
+ // The full-duplex contract: the barge monitor is live across the WHOLE agent
+ // turn — generation (thinking) and playback (speaking) — so speaking over the
+@@ -109,6 +120,7 @@ vi.mock('@/store/notifications', () => ({
+ 
+ interface HookProps {
+   busy: boolean
++  sessionId?: string
+ }
+ 
+ function renderConversation(
+@@ -118,6 +130,7 @@ function renderConversation(
+     transcript?: string
+     /** Transcripts after the kickoff turn, in order (overrides `transcript`). */
+     transcripts?: string[]
++    watchDelegations?: boolean
+   } = {}
+ ) {
+   const onInterrupt = overrides.onInterrupt ?? vi.fn()
+@@ -149,8 +162,8 @@ function renderConversation(
+   const reply = { id: 'reply-1', pending: false, text: 'Here is the answer.' }
+ 
+   const hook = renderHook(
+-    ({ busy }: HookProps) =>
+-      useVoiceConversation({
++    ({ busy, sessionId }: HookProps) => {
++      const call = useVoiceConversation({
+         busy,
+         consumePendingResponse: vi.fn(),
+         enabled: true,
+@@ -159,8 +172,13 @@ function renderConversation(
+         onSubmit,
+         onTranscribeAudio,
+         pendingResponse
+-      }),
+-    { initialProps: { busy: false } }
++      })
++      useDelegationReplyQueue({ active: Boolean(overrides.watchDelegations), muted: call.muted,
++        scope: { ...delegationScope, sessionId: sessionId ?? delegationScope.sessionId }, ownerHeld: () => true,
++        ready: call.delegationReplyReady, play: call.playDelegationReply, cancel: call.cancelDelegationReply })
++      return call
++    },
++    { initialProps: { busy: false } as HookProps }
+   )
+ 
+   onBusyChange.current = busy => hook.rerender({ busy })
+@@ -197,6 +215,85 @@ describe('useVoiceConversation full-duplex barge-in', () => {
+ 
+   afterEach(cleanup)
+ 
++  function background(id: string, complete = true) {
++    noteDelegationSpeechEvent(delegationScope, { type: 'message.start', payload: { display_kind: 'async_delegation_complete' } }, id)
++    if (complete) finishBackground(id)
++  }
++
++  function finishBackground(id: string) {
++    noteDelegationSpeechEvent(delegationScope, { type: 'message.complete', payload: { status: 'complete', text: 'Synthetic final.' } }, id,
++      [{ id, role: 'assistant', delegationReplyTurnId: id, parts: [{ type: 'text', text: 'Synthetic final.' }] }])
++  }
++
++  it('plays a muted Chained final once without reopening capture after playback', async () => {
++    const claim = vi.fn(async () => true)
++    vi.stubGlobal('hermesDesktop', { claimAmbientCue: claim })
++    let settle!: (ok: boolean) => void
++    playSpeechTextMock.mockImplementationOnce(() => new Promise<boolean>(resolve => { settle = resolve }))
++    try {
++      const { hook } = renderConversation({ watchDelegations: true })
++      await act(async () => { await hook.result.current.start() })
++      expect(hook.result.current.status).toBe('listening')
++      act(() => background('fixture-muted', false))
++      act(() => hook.result.current.toggleMute())
++      const starts = micHandle.start.mock.calls.length
++      const monitors = monitorCalls.length
++      act(() => finishBackground('fixture-muted'))
++      await waitFor(() => expect(playSpeechTextMock).toHaveBeenCalledTimes(1))
++      expect(playSpeechTextMock).toHaveBeenCalledWith('Synthetic final.', expect.any(Object))
++      await act(async () => { settle(true) })
++      act(() => background('fixture-muted'))
++      await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)) })
++      expect(playSpeechTextMock).toHaveBeenCalledTimes(1)
++      expect(claim).toHaveBeenCalledTimes(1)
++      expect(micHandle.start).toHaveBeenCalledTimes(starts)
++      expect(monitorCalls).toHaveLength(monitors)
++      expect(hook.result.current.muted).toBe(true)
++      expect(hook.result.current.status).toBe('idle')
++    } finally { cleanup(); vi.unstubAllGlobals() }
++  })
++
++  it('preserves a waiting final through mute and unmute, but not across a chat change', async () => {
++    vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn(async () => true) })
++    try {
++      const { hook } = renderConversation({ watchDelegations: true })
++      await act(async () => { await hook.result.current.start() })
++      hook.rerender({ busy: true })
++      act(() => background('fixture-waiting'))
++      act(() => hook.result.current.toggleMute())
++      act(() => hook.result.current.toggleMute())
++      hook.rerender({ busy: false })
++      await waitFor(() => expect(playSpeechTextMock).toHaveBeenCalledTimes(1))
++      hook.rerender({ busy: true })
++      act(() => background('fixture-old-chat'))
++      hook.rerender({ busy: false, sessionId: 'fixture-next-chat' })
++      await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)) })
++      expect(playSpeechTextMock).toHaveBeenCalledTimes(1)
++    } finally { cleanup(); vi.unstubAllGlobals() }
++  })
++
++  it('keeps an in-flight Chained background reply playing when the mic is muted', async () => {
++    vi.stubGlobal('hermesDesktop', { claimAmbientCue: vi.fn(async () => true) })
++    let settle!: (ok: boolean) => void
++    playSpeechTextMock.mockImplementationOnce(() => new Promise<boolean>(resolve => { settle = resolve }))
++    try {
++      const { hook } = renderConversation({ watchDelegations: true })
++      await act(async () => { await hook.result.current.start() })
++      act(() => background('fixture-playing'))
++      await waitFor(() => expect(hook.result.current.status).toBe('speaking'))
++      const starts = micHandle.start.mock.calls.length
++      const stops = stopVoicePlayback.mock.calls.length
++      act(() => hook.result.current.toggleMute())
++      expect(stopMonitor).toHaveBeenCalled()
++      expect(stopVoicePlayback).toHaveBeenCalledTimes(stops)
++      expect(hook.result.current.status).toBe('speaking')
++      await act(async () => { settle(true) })
++      expect(hook.result.current.status).toBe('idle')
++      expect(micHandle.start).toHaveBeenCalledTimes(starts)
++      expect(playSpeechTextMock).toHaveBeenCalledTimes(1)
++    } finally { cleanup(); vi.unstubAllGlobals() }
++  })
++
+   it('never arms the barge monitor when voice.barge_in is false (#126708)', async () => {
+     $bargeInEnabled.set(false)
+ 
 diff --git a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
-index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296471c578c 100644
+index c1222f36125ec3f0279687b4b4b5c704294628ec..121985c1b2f68e5a06a0d42e00a5d1a9b63d436b 100644
 --- a/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
 +++ b/apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts
 @@ -29,6 +29,8 @@ import { $voicePlayback } from '@/store/voice-playback'
@@ -1685,7 +1849,18 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
          awaitingSpokenResponseRef.current = false
          consumePendingResponse()
        }
-@@ -1114,7 +1122,7 @@ export function useVoiceConversation({
+@@ -847,7 +855,9 @@ export function useVoiceConversation({
+       // always re-arm so the user can speak immediately after cutting TTS.
+       speechStartSequenceRef.current = 0
+ 
+-      if (enabledRef.current) {
++      if (externalReply) {
++        pendingStartRef.current = enabledRef.current && !mutedRef.current
++      } else if (enabledRef.current) {
+         pendingStartRef.current = true
+       }
+ 
+@@ -1114,7 +1124,7 @@ export function useVoiceConversation({
          const replyStartedAt = replySpeechStartedAtRef.current
          const attributed = replyStartedAt !== null && audibleSpeechBetween(replyStartedAt, now) !== ''
          const audible = audibleSpeechBetween(now - BARGE_ECHO_WINDOW_MS, now)
@@ -1694,7 +1869,7 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
          bargeEchoTextRef.current = audible || wholeReply
          bargeCapturePendingRef.current = true
          bargedRef.current = true
-@@ -1135,7 +1143,7 @@ export function useVoiceConversation({
+@@ -1135,7 +1145,7 @@ export function useVoiceConversation({
  
          // Mid-generation: the transcript decides (submitCapturedUtterance): an aside joins the
          // running turn, a cancel interrupts it.
@@ -1703,7 +1878,7 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
        },
        onUtterance: audio => {
          const take = bargeTakeRef.current
-@@ -1503,6 +1511,7 @@ export function useVoiceConversation({
+@@ -1503,6 +1513,7 @@ export function useVoiceConversation({
      pendingStartRef.current = false
      stopPendingRef.current = false
      clearTurnTimeout()
@@ -1711,25 +1886,27 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
      stopVoicePlayback()
      releaseCapture()
      turnClosingRef.current = false
-@@ -1565,6 +1574,10 @@ export function useVoiceConversation({
+@@ -1565,10 +1576,10 @@ export function useVoiceConversation({
      setMuted(next)
  
      if (next) {
-+      if (delegationSpeechRef.current) {
-+        delegationSpeechRef.current = null
-+        stopVoicePlayback()
-+      }
-       // Muted means no audio leaves the device: the shared mic closes too and reopens on unmute.
+-      // Muted means no audio leaves the device: the shared mic closes too and reopens on unmute.
++      // Mic mute stops input and barge capture, not a background result already on the speaker.
        clearTurnTimeout()
        releaseCapture()
-@@ -1752,5 +1765,55 @@ export function useVoiceConversation({
+-      setStatus('idle')
++      if (!delegationSpeechRef.current) setStatus('idle')
+     } else if (enabledRef.current && statusRef.current === 'idle' && awaitingSpokenResponseRef.current) {
+       void resumeRunningTurn()
+     } else if (enabledRef.current && statusRef.current === 'idle') {
+@@ -1752,5 +1763,55 @@ export function useVoiceConversation({
      wasEnabledRef.current = enabled
    }, [callOwner, enabled, end, start])
  
 -  return { end, levelStore, liveTranscript: listener.liveTranscript, muted, start, status, stopTurn, toggleMute }
 +  const delegationReplyReady = () => Boolean(
-+    enabledRef.current && !mutedRef.current && !busyRef.current &&
-+    conversationRef.current?.speaks && statusRef.current === 'listening' &&
++    enabledRef.current && !busyRef.current && conversationRef.current?.speaks &&
++    (mutedRef.current ? statusRef.current === 'idle' : statusRef.current === 'listening') &&
 +    !listeningSpeechRef.current && !turnClosingRef.current && !stopPendingRef.current &&
 +    !bargeCapturePendingRef.current && !awaitingSpokenResponseRef.current &&
 +    !delegationSpeechRef.current && $voicePlayback.get().status === 'idle'
@@ -1750,7 +1927,7 @@ index c1222f36125ec3f0279687b4b4b5c704294628ec..d91888d93393251d4974473ed3b2a296
 +    delegationSpeechRef.current = reply
 +    replySpeechStartedAtRef.current = Date.now()
 +    setStatus('speaking')
-+    ensureBargeMonitor()
++    if (!mutedRef.current) ensureBargeMonitor()
 +    const settle = () => {
 +      if (conversationRef.current !== call || delegationSpeechRef.current !== reply) {
 +        return

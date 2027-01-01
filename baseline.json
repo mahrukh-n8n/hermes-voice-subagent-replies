@@ -2,11 +2,11 @@
   "version": "1.1.2",
   "commit": "d8778557d325ba4ad5c7da02ec9717c7e7b72e66",
   "license": "MIT",
-  "patch_sha256": "bd4b9b72b82ea20e575039ee63594c20bba381efca9da53c3b2ad3cbe3e4d735",
+  "patch_sha256": "95099882769a2a5617f9856e377da68b8e1631f7574d290ba219716d524fdde8",
   "files": {
     "KNOWN_ISSUES.md": {
       "before": null,
-      "after": "7f8a81ccc8206b6bfbc10b0ce0ff358b009b2005685945be6f159e3e6e338696"
+      "after": "4994b2554e1942bda9bd61a7c0d48bf9cfe247f73b8e34da81ffaedbf35f4126"
     },
     "apps/desktop/src/app/chat/composer/hooks/delegation-auto-read.test.tsx": {
       "before": null,
@@ -14,11 +14,11 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/delegation-claim-regressions.test.tsx": {
       "before": null,
-      "after": "2b10e877f5f352fcf1a2aa1230899b6fdb0691c1fcde735ab11d288937013d50"
+      "after": "305d8c12a1114227d890d328aec91464aa1add9c108bfb0926f52230670c3472"
     },
     "apps/desktop/src/app/chat/composer/hooks/delegation-reply-playback.test.tsx": {
       "before": null,
-      "after": "4b58f69b2da07af2c26fe4150ce7a89453d7be4fa0602b6c748af09d3fe0fdba"
+      "after": "859f4bed88001afdd7d06e51a6e2495c4131d31263312529f2a409d1e7879b22"
     },
     "apps/desktop/src/app/chat/composer/hooks/delegation-socket-replacement.test.tsx": {
       "before": null,
@@ -50,15 +50,19 @@
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.test.tsx": {
       "before": null,
-      "after": "222c8df15216fb85716edbce62ef312b1a1e367dd6c4fd676ecce0daf71c9bac"
+      "after": "880e0ba4c9331331895e51b598225ba5ee05b0bca70e3b0d3b2674e2f16723d2"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-delegation-reply-queue.ts": {
       "before": null,
-      "after": "56d9609c50446ded04143d90cf381a9c0c6936cc7209b0b88b57a9f9afac5797"
+      "after": "4a6bb9220cb59b2279666477596b9e5d6d99b5c04834cf7a07a8ed1a6344def9"
+    },
+    "apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.test.tsx": {
+      "before": "95af641e34f796cd539f06fdaf74f667742c8e6e0a12c9b8f3dab88add4b8341",
+      "after": "ee37a16be66be07f3431f6f8942c069b2bf31a213f385b1f7efdb3901b2325b4"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-conversation.ts": {
       "before": "3ab89efcb456e4110be7741766f3dd3f371ad91227aa06d203b2291f886c6565",
-      "after": "8642bf12a0b8a00db046c36cf62fa4e817c5e85cc0dd7639ea3fea98c1b95b64"
+      "after": "fa152e894440ab5738fa6a899c2c051727f83fa07da9fcf8ff7f7d6b370f80b6"
     },
     "apps/desktop/src/app/chat/composer/hooks/use-voice-live-conversation.test.ts": {
       "before": "5fcc6744418249a711ec365d7c00f9691da18d4dd6ec77e5551ce97457775eb6",

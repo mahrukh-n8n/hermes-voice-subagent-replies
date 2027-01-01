@@ -8,7 +8,7 @@
 
 In supported call modes, Hermes waits for detected quiet, then hands the final reply to the call's speech path. It doesn't read the completion card or send a new Hermes prompt. The full reply remains in chat.
 
-Hang-up, chat changes and reconnect discard queued updates. In GPT-Live and Gemini Live, mic mute stops your audio input but no longer cancels queued background replies or the GPT-Live retry. Chained mute behavior is unchanged. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. When strict arbitration is available, idle auto-read and supported calls share the same claim so both don't play the reply. Outside calls, the existing auto-read setting still applies. Manual read-aloud remains available.
+Hang-up, chat changes and reconnect discard queued updates. In Chained, GPT-Live and Gemini Live, mic mute stops your input but does not cancel background replies or the GPT-Live retry. Muted Chained calls leave the microphone and barge-in capture off while the background result plays. Webapp handoff stays text-only if same-origin locking and storage cannot prove ownership. When strict arbitration is available, idle auto-read and supported calls share the same claim so both don't play the reply. Outside calls, the existing auto-read setting still applies. Manual read-aloud remains available.
 
 | Voice mode | Subagent reply | How |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ On 30 Dec 2026, a real GPT-Live call spoke a background reply about 1.3 seconds 
 
 In a simulation with the GPT-Live client, mic mute previously stopped background replies but not ordinary replies. The fix was verified in simulation; this build has not been tested on a real call, and we do not know whether mute caused the earlier silent replies.
 
-To troubleshoot, add `?voiceTrace=1` before `#` in the Webapp URL, then open **Local voice trace**. It records only event names and relative times. Queue cleanup markers distinguish a call ending, an engine change, an ownership or route change, a chat change, and Chained mute.
+To troubleshoot, add `?voiceTrace=1` before `#` in the Webapp URL, then open **Local voice trace**. It records only event names and relative times. Queue cleanup markers distinguish a call ending, an engine change, an ownership or route change, and a chat change.
 
 **Supported source:** Hermes Agent **1.1.2**, upstream commit `d8778557d325ba4ad5c7da02ec9717c7e7b72e66`. The patch matches the Docker install stamp and the public checkout at that commit. The target's source files must also match `baseline.json` byte for byte. No settings, data or compiled assets are patched. The Hermes source in the patch is MIT-licensed; see `LICENSE`.
 
@@ -56,7 +56,7 @@ pnpm run typecheck
 pnpm run build:webapp
 ```
 
-Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. The live call above tested first-send playback only; real retry playback and two-window arbitration have not been verified. To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
+Regression tests are included in the patch. They exercise event routing, queueing and playback with mocked microphones and transports. The live call above tested first-send playback only. Muted Chained playback, live retry playback and two-window arbitration have not been verified on a real call. To check installation and rollback, run `python3 test_apply.py /path/to/pristine-hermes-git-checkout` from this repository. It uses a disposable clone.
 
 ## After a Hermes update
 
